@@ -291,6 +291,17 @@ pub struct Events {
     #[cfg(test)]
     recorded: std::sync::Mutex<Vec<Value>>,
 }
+
+// The UI correlation key survives credential refresh and contains no raw call data.
+pub(crate) fn command_display_key(call_id: &str, actor: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(call_id.len().to_le_bytes());
+    hash.update(call_id);
+    hash.update(actor.unwrap_or_default());
+    format!("{:x}", hash.finalize())
+}
+
 pub(crate) struct ModalBusyGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
 impl Drop for ModalBusyGuard {
     fn drop(&mut self) {
@@ -1504,7 +1515,29 @@ impl Events {
             self.display.busy(label);
         }
     }
+    fn busy_step(&self, label: &str, step: u32, limit: u32) {
+        if self.json || self.modal_active.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Some(screen) = crate::screen::current() {
+            screen.set_turn_step(Some((step, limit)));
+            self.display.busy(label);
+        } else {
+            self.display
+                .busy(&format!("{label} · шаг {step} / {limit}"));
+        }
+    }
     pub fn emit(&self, kind: &str, mut data: Value) {
+        let command_key = if !self.json
+            && matches!(kind, "tool_start" | "tool_result")
+            && data["name"] == "run_command"
+        {
+            data["id"]
+                .as_str()
+                .map(|id| command_display_key(id, data["agent_id"].as_str()))
+        } else {
+            None
+        };
         let structured_tool_start_args = if kind == "tool_start"
             && data.get("name") == Some(&json!("read_tool_output"))
             && let Some(object) = data.as_object_mut()
@@ -1708,6 +1741,9 @@ impl Events {
         if self.json {
             let _ = writeln!(io::stdout(), "{data}");
         } else {
+            if let Some(key) = command_key {
+                data["id"] = Value::String(key);
+            }
             self.display.emit(kind, &data);
         }
     }
@@ -7288,12 +7324,12 @@ fn accept_steering_messages(
         return Ok(0);
     }
     let mut accepted = 0usize;
-    while let Some(raw) = screen.peek_steer_next() {
+    while let Some(claim) = screen.claim_steer_next() {
         if cancel.is_cancelled() {
             break;
         }
         events.refresh_keys(store)?;
-        let clean_text = match events.redact_checked(raw.trim()) {
+        let clean_text = match events.redact_checked(claim.text().trim()) {
             Ok(clean) => clean,
             Err(_) => {
                 events.emit(
@@ -7306,7 +7342,7 @@ fn accept_steering_messages(
             }
         };
         if clean_text.is_empty() {
-            let _ = screen.pop_steer_front(&raw);
+            claim.commit();
             continue;
         }
         let mut next_task = session.task_state.clone();
@@ -7364,12 +7400,12 @@ fn accept_steering_messages(
                 && serde_json::to_value(&disk).ok() == serde_json::to_value(&candidate).ok()
             {
                 *session = disk;
-                let _ = screen.pop_steer_front(&raw);
+                claim.commit();
             }
             return Err(save_err);
         }
         *session = candidate;
-        let _ = screen.pop_steer_front(&raw);
+        claim.commit();
         accepted += 1;
         if saved > 0 {
             ContextPreparation::Compacted {
@@ -8172,7 +8208,7 @@ async fn turn_inner(
             messages.extend(sanitized_history);
             agents.redact_records();
             let mut guard = StreamGuard::from_events(events)?;
-            events.busy(&format!("Думаю · шаг {} / {}", step + 1, cli.max_steps));
+            events.busy_step("Думаю", step + 1, cli.max_steps);
             let mut emit = |chunk: &str| {
                 let clean = guard.push(chunk, false);
                 if !clean.is_empty() && !review_mode.is_enabled() {
@@ -8846,11 +8882,11 @@ async fn turn_inner(
                                     )];
                                     messages.extend(sanitized_repair_history);
                                     let mut guard = StreamGuard::from_events(events)?;
-                                    events.busy(&format!(
-                                        "Исправляю по финальному ревью · шаг {} / {}",
+                                    events.busy_step(
+                                        "Исправляю по финальному ревью",
                                         repair_steps_taken + 1,
-                                        total_repair_steps
-                                    ));
+                                        total_repair_steps,
+                                    );
                                     let mut emit = |chunk: &str| {
                                         let _ = guard.push(chunk, false);
                                     };
@@ -9823,7 +9859,15 @@ async fn turn_inner(
                     step_gen,
                     events,
                 );
-                let event_receipt = receipt.clone();
+                let event_receipt = if name == "run_command"
+                    && !events.json
+                    && crate::screen::current().is_some()
+                {
+                    &outcome.content
+                } else {
+                    &receipt
+                };
+                let event_receipt = event_receipt.clone();
                 crate::operation_receipts::put_message(session, call, &outcome, receipt)?;
                 sync_agents(session, &mut agents, events)?;
                 session.save(store)?;
@@ -9972,6 +10016,11 @@ async fn turn_inner(
             Err(error.context(format!("Сохранение состояния: {cleanup:#}")))
         }
     };
+    if !events.json
+        && let Some(screen) = crate::screen::current()
+    {
+        screen.set_turn_step(None);
+    }
     match (result, cleanup) {
         (Ok(code), Ok(())) => {
             if let Some(summary) = done {
@@ -14753,7 +14802,7 @@ mod tests {
         );
         let obs_snap = observations.as_ref().unwrap().lock().unwrap().snapshot();
         assert_eq!(obs_snap.clarifications.len(), 2);
-        assert_eq!(screen.peek_steer_next(), None);
+        assert!(screen.claim_steer_next().is_none());
         assert_eq!(
             screen.take_queue(),
             vec![

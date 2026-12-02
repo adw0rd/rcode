@@ -2,7 +2,7 @@
 //! permissions stay in app, durable intent precedes spawn, publication follows commit.
 use crate::{
     agents::AgentRequest,
-    app::Events,
+    app::{Events, command_display_key},
     artifacts::ArtifactStore,
     config::ConfigStore,
     jobs::{JobKind, JobOrigin, JobSnapshot, JobSpec, JobStatus, JobsSupervisor},
@@ -57,21 +57,58 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub(crate) async fn wait(
+struct LiveCommand<'a> {
+    events: &'a Events,
+    screen: std::sync::Arc<crate::screen::Screen>,
+    key: String,
+}
+impl LiveCommand<'_> {
+    fn show(&self, view: &JobSnapshot) -> Result<()> {
+        let stdout = self.events.redact_checked(&view.stdout)?;
+        let stderr = self.events.redact_checked(&view.stderr)?;
+        crate::presentation::live_command_output(&self.screen, &self.key, &stdout, &stderr);
+        Ok(())
+    }
+}
+
+async fn wait(
     jobs: &JobsSupervisor,
     owner: Option<&str>,
     id: &str,
     worker: Option<&AgentRequest>,
     scope: &CancellationToken,
+    live: Option<&LiveCommand<'_>>,
 ) -> Result<JobSnapshot> {
     tokio::time::timeout(Duration::from_secs(310), async {
+        let mut next_sample = tokio::time::Instant::now();
+        let mut last_output = None;
         loop {
             if worker.is_some_and(|a| a.reply.is_closed() || a.cancel.is_cancelled()) {
                 scope.cancel();
             }
-            let view = jobs.poll(owner, id, 0, 0, 4).await?;
+            let now = tokio::time::Instant::now();
+            let sample = live.filter(|_| now >= next_sample && !scope.is_cancelled());
+            let view = jobs
+                .poll(owner, id, 0, 0, if sample.is_some() { PAGE } else { 4 })
+                .await?;
             if view.status != JobStatus::Running {
                 return jobs.poll(owner, id, 0, 0, PAGE).await;
+            }
+            if let Some(live) = sample {
+                next_sample = now + Duration::from_millis(120);
+                let stamp = (
+                    view.next_stdout_offset,
+                    view.next_stderr_offset,
+                    view.credential_epoch,
+                );
+                if last_output != Some(stamp)
+                    && jobs
+                        .publish_snapshot(&view, |view| live.show(view))
+                        .await
+                        .is_ok()
+                {
+                    last_output = Some(stamp);
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -270,7 +307,18 @@ impl Durable<'_> {
                 turn_cancel.is_cancelled(),
             ));
         }
-        wait(self.jobs, owner, &id, worker, &scope).await?;
+        let live = if !self.events.json
+            && matches!(authority, crate::sandbox::ExecutionAuthority::ModelTool(_))
+        {
+            crate::screen::current().map(|screen| LiveCommand {
+                events: self.events,
+                screen,
+                key: command_display_key(&call.id, owner),
+            })
+        } else {
+            None
+        };
+        wait(self.jobs, owner, &id, worker, &scope, live.as_ref()).await?;
         self.events.refresh_keys(self.store)?;
         let secrets = self.events.secret_snapshot();
         self.jobs.refresh_credentials(&secrets).await?;
@@ -342,7 +390,7 @@ pub(crate) async fn standalone(
     let _guard = CancelOnDrop(scope.clone());
     let result: Result<ToolOutcome> = async {
         let started = jobs.start(spec, scope.clone()).await?;
-        let view = wait(&jobs, None, &started.id, None, &scope).await?;
+        let view = wait(&jobs, None, &started.id, None, &scope, None).await?;
         let off_meta = crate::sandbox::SandboxReceiptMeta::off();
         jobs.publish_snapshot(&view, |view| Ok(outcome(view, false, &off_meta)))
             .await
@@ -771,7 +819,7 @@ mod tests {
         )
         .unwrap();
         let started = jobs.start(spec, cancel.clone()).await.unwrap();
-        let view = wait(&jobs, Some("worker-safe"), &started.id, None, &cancel)
+        let view = wait(&jobs, Some("worker-safe"), &started.id, None, &cancel, None)
             .await
             .unwrap();
         assert_eq!(view.stdout, "abc", "successful native EOF was not reached");

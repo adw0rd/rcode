@@ -1649,6 +1649,10 @@ impl Tools {
     }
 
     pub fn diff(&self) -> Result<String> {
+        Ok(bounded(&self.diff_report()?.into_text(), MAX_OUTPUT_BYTES))
+    }
+
+    pub(crate) fn diff_report(&self) -> Result<crate::checkpoint_diff::CheckpointDiff> {
         let mut changes = BTreeMap::<(Option<&Path>, &Path), &Change>::new();
         let mut shell_used = false;
         for turn in &self.checkpoints.turns {
@@ -1659,9 +1663,10 @@ impl Tools {
                     .or_insert(change);
             }
         }
-        let mut out = String::new();
+        let mut report = crate::checkpoint_diff::CheckpointDiff::default();
         for ((root, relative), change) in changes {
-            if out.len() >= MAX_OUTPUT_BYTES {
+            if report.bytes() >= MAX_OUTPUT_BYTES {
+                report.notes.push_str("[список файлов ограничен]\n");
                 break;
             }
             let path = display_path(root, relative);
@@ -1672,7 +1677,7 @@ impl Tools {
                 let (parent, name) = parent_handle(&dir, &relative)?;
                 snapshot(&parent, Path::new(&name), MAX_FILE_BYTES)
             });
-            match current {
+            let text = match current {
                 Ok(current) => {
                     let before = change
                         .before
@@ -1686,25 +1691,23 @@ impl Tools {
                     let new = String::from_utf8_lossy(
                         current.as_ref().map_or(&[], |s| s.bytes.as_slice()),
                     );
-                    out.push_str(&unified_diff(&path, &old, &new));
+                    unified_diff(&path, &old, &new)
                 }
-                Err(error) => out.push_str(&format!("{}: {error}\n", path.display())),
-            }
-        }
-        if out.is_empty() {
-            out.push_str("Нет отслеживаемых файловых изменений.\n");
+                Err(error) => format!("{}: {error}\n", path.display()),
+            };
+            report.push_file(path, text);
         }
         if shell_used {
-            out.push_str(SHELL_NOTE);
-            out.push('\n');
+            report.notes.push_str(SHELL_NOTE);
+            report.notes.push('\n');
         }
         if !self.checkpoints.orphan_stages.is_empty() {
-            out.push_str(&format!(
+            report.notes.push_str(&format!(
                 "WAL оставил {} неизвестных служебных stage-каталогов без изменения; они не будут переиспользованы или удалены автоматически.\n",
                 self.checkpoints.orphan_stages.len()
             ));
         }
-        Ok(bounded(&out, MAX_OUTPUT_BYTES))
+        Ok(report)
     }
 
     // Explicit /undo and /diff can access only journaled paths. Opening this

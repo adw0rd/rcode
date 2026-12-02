@@ -102,7 +102,7 @@ def main(binary):
                 terminal.editor_after('FULL_PTY_DONE',mark)
                 assert (home/'full-pty'/'gone').exists(),'denied rm must leave the file'
                 mark=terminal.mark();terminal.send('FULL_RM again\r')
-                terminal.until(lambda:'● run_command' in terminal.text(mark),'second deletion tool started')
+                terminal.until(lambda:'● $' in terminal.text(mark),'second deletion tool started')
                 terminal.until(lambda:'Разрешить «удаления в' in terminal.text(mark),'deletion panel again')
                 terminal.pump(0);time.sleep(0.2);terminal.pump(0)
                 terminal.send('a')

@@ -3,6 +3,7 @@ pub mod agents;
 pub mod ask_user;
 pub mod balance;
 mod certificates;
+mod checkpoint_diff;
 pub(crate) mod commands;
 pub mod config;
 pub mod context;

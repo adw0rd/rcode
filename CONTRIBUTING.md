@@ -1,11 +1,12 @@
 # Участие в разработке
 
-Понадобится Rust 1.88+. Клонируйте репозиторий и установите локальную сборку:
+Понадобится Rust 1.88+. Клонируйте репозиторий и соберите локальный бинарник:
 
 ```sh
 git clone https://github.com/adw0rd/rcode.git
 cd rcode
-cargo install --path . --locked
+cargo build --release --locked
+./target/release/rcode --version
 ```
 
 Перед отправкой изменений выполните:
@@ -18,6 +19,8 @@ cargo build --release --locked
 ```
 
 Обычные проверки не требуют API-ключей. Терминальные проверки на Linux/macOS используют Python 3 со стандартными модулями PTY, TLS-проверки — OpenSSL. Изменения адаптеров проверяйте локальными HTTP/SSE/TLS-серверами; при проверке живого API явно указывайте модель и фактический результат.
+
+Для изменений полноэкранного интерфейса запустите `RCODE_REQUIRE_PTY_TEST=1 cargo test --test terminal_pty --test full_access_pty`. При ручной проверке запускайте `./target/release/rcode` по явному пути, поскольку в `PATH` может быть другая сборка с тем же номером версии.
 
 Проверка настоящих Superpowers без сети и модели:
 

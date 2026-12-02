@@ -361,6 +361,7 @@ pub enum Input {
 pub struct Editor {
     history: Vec<String>,
     custom: Vec<MenuCommand>,
+    stashed: Option<Buffer>,
 }
 
 impl Editor {
@@ -399,6 +400,15 @@ impl Editor {
         let mut menu = builtin_menu();
         menu.extend(self.custom.iter().cloned());
         let mut state = ReadState::new(menu);
+        state.stashed = self.stashed.take();
+        if let Some(screen) = &frame.screen
+            && let Some(text) = screen.take_recalled_draft()
+        {
+            state.buffer = Buffer {
+                cursor: text.len(),
+                text,
+            };
+        }
         loop {
             let (width, height) = terminal::size()?;
             let view = if frame.fullscreen() {
@@ -408,8 +418,35 @@ impl Editor {
             };
             frame.draw(&view, width)?;
             match frame.event()? {
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && key.code == KeyCode::Char('r')
+                        && key.modifiers == KeyModifiers::CONTROL =>
+                {
+                    let choices: Vec<_> = self
+                        .history
+                        .iter()
+                        .rev()
+                        .map(|entry| Choice {
+                            label: entry.clone(),
+                            detail: String::new(),
+                            enabled: true,
+                        })
+                        .collect();
+                    let mut picker = Picker::new(&choices, 0);
+                    frame.mode = crate::screen::Mode::Picker;
+                    let recalled = run_picker(&mut frame, "История ввода", &mut picker, None)?;
+                    frame.mode = crate::screen::Mode::Editor;
+                    if let Some(index) = recalled {
+                        state.buffer.clear();
+                        state.buffer.insert(&choices[index].label);
+                        state.reset_history_navigation();
+                        state.menu_dismissed = true;
+                    }
+                }
                 Event::Key(key) => {
                     if let Some(input) = state.key(key, &self.history) {
+                        self.stashed = state.stashed;
                         return Ok(input);
                     }
                 }
@@ -469,6 +506,15 @@ pub(crate) fn select_with_updates(
     let _guard = TerminalGuard::enter()?;
     let mut frame = InlineFrame::new(crate::screen::Mode::Picker);
     let mut picker = Picker::new(choices, current);
+    run_picker(&mut frame, title, &mut picker, updates)
+}
+
+fn run_picker(
+    frame: &mut InlineFrame,
+    title: &str,
+    picker: &mut Picker<'_>,
+    updates: Option<&mpsc::Receiver<(usize, String)>>,
+) -> Result<Option<usize>> {
     let mut dirty = true;
     loop {
         if let Some(updates) = updates {
@@ -480,9 +526,9 @@ pub(crate) fn select_with_updates(
         let (width, height) = terminal::size()?;
         if dirty {
             let view = if frame.fullscreen() {
-                viewport_picker_view(title, &picker, width, height)
+                viewport_picker_view(title, picker, width, height)
             } else {
-                picker_view(title, &picker, width, height)
+                picker_view(title, picker, width, height)
             };
             frame.draw(&view, width)?;
             dirty = false;
@@ -529,6 +575,106 @@ pub(crate) fn select_with_updates(
                 picker.query.insert(&text.replace(['\n', '\r'], " "));
                 picker.filter();
             }
+            Event::Resize(_, _) => frame.resized()?,
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn browse_diff(
+    files: &[crate::checkpoint_diff::FileDiff],
+    redact: impl Fn(&str) -> String,
+) -> Result<()> {
+    use crate::screen::Mode;
+
+    let choices: Vec<_> = files
+        .iter()
+        .map(|file| Choice {
+            label: redact(&file.path.to_string_lossy()),
+            detail: String::new(),
+            enabled: true,
+        })
+        .collect();
+    let _guard = TerminalGuard::enter()?;
+    let mut picker = Picker::new(&choices, 0);
+    loop {
+        let selected = run_picker(
+            &mut InlineFrame::new(Mode::Picker),
+            "Файлы сессии · /diff",
+            &mut picker,
+            None,
+        )?;
+        let Some(index) = selected else { return Ok(()) };
+        if !read_patch(&choices[index].label, &redact(&files[index].text))? {
+            return Ok(());
+        }
+    }
+}
+
+fn read_patch(path: &str, text: &str) -> Result<bool> {
+    let mut frame = InlineFrame::new(crate::screen::Mode::Picker);
+    let mut offset = 0usize;
+    let mut last_width = None;
+    let mut rows = Vec::new();
+    loop {
+        let (width, height) = terminal::size()?;
+        let cells = usize::from(width.saturating_sub(1));
+        if last_width != Some(width) {
+            rows = text
+                .lines()
+                .flat_map(|line| {
+                    let style = match line {
+                        s if s.starts_with("--- ") || s.starts_with("+++ ") => RowStyle::Subtle,
+                        s if s.starts_with("@@") => RowStyle::Border,
+                        s if s.starts_with('+') => RowStyle::Success,
+                        s if s.starts_with('-') => RowStyle::Error,
+                        _ => RowStyle::Normal,
+                    };
+                    crate::screen::wrap(line, cells)
+                        .into_iter()
+                        .map(move |row| (row, style))
+                })
+                .collect();
+            last_width = Some(width);
+        }
+        let height = usize::from(frame.panel_height(height));
+        let page = height.saturating_sub(2).max(1);
+        let max_offset = rows.len().saturating_sub(page);
+        offset = offset.min(max_offset);
+        let mut view = View::new();
+        view.cursor_visible = false;
+        if height >= 2 {
+            view.push(
+                border(&format!(" /diff · {} ", flat(path)), cells, true),
+                RowStyle::Border,
+                cells,
+            );
+        }
+        for (row, style) in rows.iter().skip(offset).take(page) {
+            view.push(row, *style, cells);
+        }
+        if height >= 3 {
+            view.push(
+                "↑↓ и PgUp/PgDn прокрутка · Esc к файлам",
+                RowStyle::Subtle,
+                cells,
+            );
+        }
+        frame.draw(&view, width)?;
+        match frame.event()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Esc => return Ok(true),
+                KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(false);
+                }
+                KeyCode::Up => offset = offset.saturating_sub(1),
+                KeyCode::Down => offset = offset.saturating_add(1),
+                KeyCode::PageUp => offset = offset.saturating_sub(page),
+                KeyCode::PageDown => offset = offset.saturating_add(page),
+                KeyCode::Home => offset = 0,
+                KeyCode::End => offset = max_offset,
+                _ => {}
+            },
             Event::Resize(_, _) => frame.resized()?,
             _ => {}
         }
@@ -774,6 +920,7 @@ impl Buffer {
 
 struct ReadState {
     buffer: Buffer,
+    stashed: Option<Buffer>,
     history_index: Option<usize>,
     draft: String,
     command_index: usize,
@@ -785,6 +932,7 @@ impl Default for ReadState {
     fn default() -> Self {
         Self {
             buffer: Buffer::default(),
+            stashed: None,
             history_index: None,
             draft: String::new(),
             command_index: 0,
@@ -813,7 +961,14 @@ impl ReadState {
                     if self.buffer.text.is_empty() {
                         return Some(Input::Interrupt);
                     }
-                    *self = Self::default();
+                    self.buffer.clear();
+                    self.reset_history_navigation();
+                }
+                KeyCode::Char('s') if key.kind == KeyEventKind::Press && !alt => {
+                    let restored = self.stashed.take().unwrap_or_default();
+                    let current = std::mem::replace(&mut self.buffer, restored);
+                    self.stashed = (!current.text.is_empty()).then_some(current);
+                    self.reset_history_navigation();
                 }
                 KeyCode::Char('d') => {
                     if self.buffer.text.is_empty() {
@@ -877,20 +1032,11 @@ impl ReadState {
                     self.history(history, !down);
                 }
             }
-            KeyCode::Left => {
-                if alt {
-                    self.buffer.left_word();
-                } else {
-                    self.buffer.left();
-                }
-            }
-            KeyCode::Right => {
-                if alt {
-                    self.buffer.right_word();
-                } else {
-                    self.buffer.right();
-                }
-            }
+            // Ghostty on macOS maps Option+Arrow to ESC b/f (Alt+b/f).
+            KeyCode::Left | KeyCode::Char('b') if alt => self.buffer.left_word(),
+            KeyCode::Right | KeyCode::Char('f') if alt => self.buffer.right_word(),
+            KeyCode::Left => self.buffer.left(),
+            KeyCode::Right => self.buffer.right(),
             KeyCode::Backspace if alt => {
                 self.buffer.delete_word();
                 self.edited();
@@ -921,6 +1067,12 @@ impl ReadState {
     fn edited(&mut self) {
         self.command_index = 0;
         self.menu_dismissed = false;
+    }
+
+    fn reset_history_navigation(&mut self) {
+        self.history_index = None;
+        self.draft.clear();
+        self.edited();
     }
     fn commands(&self) -> Vec<usize> {
         if self.menu_dismissed {
@@ -1076,6 +1228,7 @@ struct View {
     styles: Vec<RowStyle>,
     cursor_row: usize,
     cursor_col: usize,
+    cursor_visible: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1083,6 +1236,7 @@ enum RowStyle {
     Normal,
     Border,
     Error,
+    Success,
     ShellInput(usize),
     Subtle,
     Selected,
@@ -1096,6 +1250,7 @@ impl View {
             styles: vec![],
             cursor_row: 0,
             cursor_col: 0,
+            cursor_visible: true,
         }
     }
 
@@ -1218,16 +1373,19 @@ fn editor_layout(
     view.cursor_col =
         (UnicodeWidthStr::width(prefix) + input.cursor_col).min(width.saturating_sub(1));
     if framed {
+        let label = if shell_mode {
+            " Enter — выполнить локально "
+        } else if state.stashed.is_some() && state.buffer.text.is_empty() {
+            " Ctrl+S вернуть черновик "
+        } else if state.stashed.is_some() && width >= 45 {
+            " Ctrl+R история · Ctrl+S сменить черновик "
+        } else if width >= 45 {
+            " Ctrl+R история · Ctrl+S отложить "
+        } else {
+            ""
+        };
         view.push(
-            border(
-                if shell_mode {
-                    " Enter — выполнить локально "
-                } else {
-                    ""
-                },
-                width,
-                false,
-            ),
+            border(label, width, false),
             if shell_mode {
                 RowStyle::Error
             } else {
@@ -1631,12 +1789,15 @@ impl InlineFrame {
                         RowStyle::Normal => Paint::Normal,
                         RowStyle::Border => Paint::Border,
                         RowStyle::Error => Paint::Error,
+                        RowStyle::Success => Paint::Success,
                         RowStyle::ShellInput(marker) => Paint::ShellInput(*marker),
                         RowStyle::Subtle | RowStyle::Disabled => Paint::Muted,
                         RowStyle::Selected => Paint::Selected,
                     })
                     .collect(),
-                cursor: Some((view.cursor_row, view.cursor_col)),
+                cursor: view
+                    .cursor_visible
+                    .then_some((view.cursor_row, view.cursor_col)),
                 mode: self.mode,
             });
             return Ok(());
@@ -1654,6 +1815,7 @@ impl InlineFrame {
             match style {
                 RowStyle::Border => queue!(self.output, SetForegroundColor(Color::DarkCyan))?,
                 RowStyle::Error => queue!(self.output, SetForegroundColor(Color::Red))?,
+                RowStyle::Success => queue!(self.output, SetForegroundColor(Color::Green))?,
                 RowStyle::Subtle | RowStyle::Disabled => {
                     queue!(self.output, SetForegroundColor(Color::DarkGrey))?
                 }
@@ -1691,7 +1853,10 @@ impl InlineFrame {
             queue!(self.output, MoveUp(up as u16))?;
         }
         self.cursor_row = view.cursor_row;
-        queue!(self.output, MoveToColumn(view.cursor_col as u16), Show)?;
+        queue!(self.output, MoveToColumn(view.cursor_col as u16))?;
+        if view.cursor_visible {
+            queue!(self.output, Show)?;
+        }
         self.output.flush()
     }
 

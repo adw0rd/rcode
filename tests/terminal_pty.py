@@ -723,9 +723,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                        "finish_reason": "tool_calls"}]})
             return
         if prompt == "TOOL_DETAILS_TOGGLE" and body["messages"][-1]["role"] == "user":
+            command = (
+                "printf '%s output\\n' first second third; "
+                "printf '%s%s\\n' pty-router -fixture >&2; "
+                "printf '%s stream\\n' error >&2; "
+                "until [ -f release-output ]; do sleep 0.05; done; "
+                "printf '%s output\\n' fourth"
+            )
             self.reply({"choices": [{"message": {"role": "assistant", "content": None,
                        "tool_calls": [{"id": "call_tool_details", "type": "function", "function": {
-                           "name": "run_command", "arguments": json.dumps({"command": "printf 'first output\\nsecond output\\nthird output\\n'"})}}]},
+                           "name": "run_command", "arguments": json.dumps({"command": command})}}]},
                        "finish_reason": "tool_calls"}]})
             return
         if prompt == "ALWAYS_REPEAT":
@@ -831,6 +838,29 @@ def main(binary):
             assert sum(not row for row in terminal.grid.rows()[:20]) >= 10, terminal.dump()
             terminal.capture("initial")
             assert terminal.grid.keyboard_stack[-1] & 1, "Shift+Enter requires keyboard protocol opt-in"
+
+            # Ghostty on macOS sends ESC b/f for Option+Arrow. Other terminals
+            # send modified arrow sequences. Both must move the prompt cursor.
+            draft = "один два три"
+            terminal.send(draft)
+            for encoding, left, right in [
+                ("Ghostty", "\x1bb", "\x1bf"),
+                ("modified arrows", "\x1b[1;3D", "\x1b[1;3C"),
+            ]:
+                for keys, column in [
+                    (left, len("один два ")),
+                    (left, len("один ")),
+                    (right, len("один два ")),
+                    (right, len(draft)),
+                ]:
+                    terminal.send(keys)
+                    terminal.until(lambda: terminal.grid.cursor_visible
+                                   and terminal.grid.row == terminal.grid.height - 4
+                                   and terminal.grid.col == 2 + column
+                                   and draft in terminal.grid.rows()[-4],
+                                   f"{encoding} word movement to column {column}")
+            terminal.send("\x15")
+            terminal.until(terminal.editor_ready, "editor after clearing the word movement draft")
 
             # Review target selection is local configuration only; the
             # per-run toggle controls whether a later user turn gets one
@@ -978,12 +1008,46 @@ def main(binary):
             terminal.assert_footer()
             phase("history complete")
 
+            requests_before = len(fixture.recorded())
+            terminal.send("draft\x01\x12")
+            terminal.until(lambda: any("История ввода" in row for row in terminal.grid.rows()),
+                           "Ctrl+R opens input history")
+            terminal.send("history_request")
+            terminal.until(lambda: any("› HISTORY_REQUEST" in row for row in terminal.grid.rows()),
+                           "input history finds a case-insensitive match")
+            terminal.send("\x1b")
+            terminal.until(lambda: terminal.grid.rows()[-4].strip("│ ") == "draft"
+                           and terminal.grid.col == 2, "Esc restores draft and cursor")
+            terminal.send("\x12")
+            terminal.until(lambda: any("История ввода" in row for row in terminal.grid.rows()),
+                           "reopen input history")
+            terminal.send("history_request\r")
+            terminal.until(lambda: terminal.grid.rows()[-4].strip("│ ") == "HISTORY_REQUEST",
+                           "Enter recalls the chosen text for editing")
+            assert len(fixture.recorded()) == requests_before, "History picker sent a request"
+            terminal.send("\x03")
+            terminal.until(terminal.editor_ready, "editor after clearing recalled text")
+
+            terminal.send("леса\x01\x13")
+            terminal.until(lambda: terminal.editor_ready() and "Ctrl+S вернуть" in terminal.grid.rows()[-3],
+                           "Ctrl+S stashes the draft")
+            terminal.command("/status", "gamma-choice")
+            terminal.send("\x13+")
+            terminal.until(lambda: terminal.grid.rows()[-4].strip("│ ") == "+леса",
+                           "Ctrl+S restores the draft and cursor after another command")
+            terminal.send("\x03")
+            terminal.until(terminal.editor_ready, "editor after clearing restored draft")
+            terminal.command("/diff", "Нет отслеживаемых файловых изменений")
+
             mark = terminal.mark()
             terminal.send("STREAM_REQUEST\r")
             terminal.until(fixture.stream_first.is_set, "first SSE fragment sent")
             terminal.expect_body("STREAM_FIRST")
             terminal.until(terminal.busy_ready, "busy panel during unfinished SSE")
             terminal.assert_footer("gamma-choice", "custom", "high", "ask")
+            terminal.until(lambda: "шаг 1/32" in terminal.grid.rows()[-1],
+                           "model step belongs in the last status row")
+            assert not any("шаг 1" in row for row in terminal.grid.rows()[:-2]), terminal.dump()
             terminal.capture("stream_first")
             terminal.send("foo")
             terminal.drain()
@@ -997,7 +1061,8 @@ def main(binary):
             assert terminal.busy_ready(), "Second SSE fragment prematurely restored editor"
             for width, height in [(80, 24), (36, 10), (140, 28)]:
                 terminal.resize(width, height)
-                terminal.until(lambda: "Контекст" in terminal.grid.rows()[-1],
+                terminal.until(lambda: "Контекст" in terminal.grid.rows()[-1]
+                               and "шаг 1/32" in terminal.grid.rows()[-1],
                                f"footer at bottom during SSE after resize to {width}x{height}")
                 terminal.assert_footer("high", "ask")
                 assert terminal.busy_ready(), terminal.dump()
@@ -1005,11 +1070,13 @@ def main(binary):
             fixture.release_stream_second.set()
             terminal.editor_after("STREAM_SECOND", mark)
             terminal.expect_body("STREAM_SECOND")
+            assert "шаг 1/32" not in terminal.grid.rows()[-1], terminal.dump()
 
             phase("queued typing during turn")
 
             # Печатаем во время хода: черновик виден в панели, Enter — в очередь.
             mark = terminal.mark()
+            before_busy = len(fixture.recorded())
             terminal.send("BUSY_TYPE_PROMPT\r")
             terminal.until(fixture.busy_started.is_set, "busy turn started for queued typing")
             terminal.expect_body("BUSY_FIRST")
@@ -1019,14 +1086,33 @@ def main(binary):
             terminal.until(lambda: "▸ queued вопрос" in terminal.text(mark),
                            "draft row shown in the busy panel")
             terminal.send("\r")
-            terminal.until(lambda: "в очереди: 1" in terminal.text(mark),
-                           "queued message counter")
+            terminal.until(lambda: any("в очереди: 1 · ↑ вернуть" in row for row in terminal.grid.rows())
+                           and any("│ · queued вопрос" in row for row in terminal.grid.rows()),
+                           "queued message preview and recall shortcut")
+            terminal.send("вернуть на правку\r")
+            terminal.until(lambda: any("в очереди: 2" in row for row in terminal.grid.rows())
+                           and any("│ · вернуть на правку" in row for row in terminal.grid.rows()),
+                           "second queued message preview")
+            terminal.send("\x1b[A")
+            terminal.until(lambda: any("│ ▸ вернуть на правку" in row for row in terminal.grid.rows())
+                           and any("в очереди: 1" in row for row in terminal.grid.rows())
+                           and not any("│ · вернуть на правку" in row for row in terminal.grid.rows()),
+                           "Up returns only the latest item to the busy draft")
+            terminal.send("\x1b[200~ после вставки\x1b[201~")
+            terminal.until(lambda: any("│ ▸ вернуть на правку после вставки" in row for row in terminal.grid.rows()),
+                           "paste edits the recalled busy draft")
             fixture.release_busy.set()
-            terminal.editor_after("BUSY_SECOND", mark)
+            terminal.expect("BUSY_SECOND", mark)
             # После хода очередь отправляется сама: новый ход с этим сообщением.
-            terminal.until(lambda: "QUEUED_TURN_DONE" in terminal.text(mark),
-                           "queued turn executed automatically")
+            terminal.until(lambda: "QUEUED_TURN_DONE" in terminal.text(mark)
+                           and terminal.grid.cursor_visible
+                           and terminal.grid.rows()[-4].strip("│ ") == "вернуть на правку после вставки",
+                           "remaining queued turn runs and recalled draft returns to the editor")
             terminal.expect_body("QUEUED_TURN_DONE")
+            assert not any(message.get("role") == "user" and str(message.get("content")).startswith("вернуть на правку")
+                           for request in fixture.recorded()[before_busy:] for message in request["messages"])
+            terminal.send("\x03")
+            terminal.until(terminal.editor_ready, "editor after clearing the recalled message")
             phase("stream complete")
 
             mark = terminal.mark()
@@ -1158,6 +1244,38 @@ def main(binary):
             terminal.editor_after("TOOL_FINISHED_APPROVAL_RIGHT", mark)
             assert (workspace / "right.txt").read_text() == "approved via PTY\n"
 
+            patch_content = "approved via PTY\n" + "".join(f"PATCH_LINE_{index:03d}\n" for index in range(50))
+            (workspace / "right.txt").write_text(patch_content)
+            requests_before = len(fixture.recorded())
+            terminal.send("/diff\r")
+            terminal.until(lambda: any("Файлы сессии" in row for row in terminal.grid.rows())
+                           and any("› approved.txt" in row for row in terminal.grid.rows())
+                           and any("right.txt" in row for row in terminal.grid.rows()),
+                           "/diff opens a list of checkpointed files")
+            terminal.send("\x1b[B\r")
+            terminal.until(lambda: terminal.grid.rows()[0].startswith("╭ /diff · right.txt")
+                           and any("+++ b/right.txt" in row for row in terminal.grid.rows()),
+                           "Enter opens the selected file patch")
+            terminal.send("\x1b[6~")
+            terminal.until(lambda: any("+PATCH_LINE_030" in row for row in terminal.grid.rows()),
+                           "PageDown advances through the patch")
+            terminal.resize(36, 10)
+            terminal.until(lambda: terminal.grid.rows()[0].startswith("╭ /diff · right.txt")
+                           and "Контекст" in terminal.grid.rows()[-1], "patch viewer after resize")
+            terminal.send("\x1b[F")
+            terminal.until(lambda: any("+PATCH_LINE_049" in row for row in terminal.grid.rows()),
+                           "End scrolls to the end of the selected patch")
+            terminal.resize(140, 28)
+            terminal.until(lambda: terminal.grid.rows()[0].startswith("╭ /diff · right.txt")
+                           and "Контекст" in terminal.grid.rows()[-1], "patch viewer after widening")
+            terminal.send("\x1b")
+            terminal.until(lambda: any("› right.txt" in row for row in terminal.grid.rows()),
+                           "Esc returns to the selected file")
+            terminal.send("\x1b")
+            terminal.until(terminal.editor_ready, "Esc closes the diff viewer")
+            assert (workspace / "right.txt").read_text() == patch_content
+            assert len(fixture.recorded()) == requests_before, "/diff sent a model request"
+
             phase("always rule")
 
             # Left wraps from the default deny choice to the final choice.
@@ -1171,7 +1289,7 @@ def main(binary):
             terminal.expect_body("touch arrow-left.txt")
             terminal.expect_body("# comment")
             code_row = next(index for index, row in enumerate(terminal.grid.rows())
-                            if "touch arrow-left.txt" in row)
+                            if row.startswith("│ touch arrow-left.txt"))
             code_start = terminal.grid.rows()[code_row].index("touch arrow-left.txt")
             code_end = code_start + len("touch arrow-left.txt")
             assert all(color is not None and color.startswith("48;5;236")
@@ -1219,19 +1337,39 @@ def main(binary):
             terminal.editor_after("TOOL_FINISHED_APPROVAL_ALWAYS", mark)
             assert (workspace / "always.txt").read_text() == "always via PTY\n", terminal.dump()
 
-            # Ctrl+O changes only the visible receipt detail while the next
-            # model response is held; the receipt remains available in history.
+            # The local process holds before EOF so a finished receipt cannot
+            # accidentally satisfy the live output assertions.
             mark = terminal.mark()
             terminal.send("TOOL_DETAILS_TOGGLE\r")
+            terminal.until(lambda: "↳ выполняется" in "\n".join(terminal.grid.rows())
+                           and "stderr: error stream" in "\n".join(terminal.grid.rows())
+                           and "stdout: third output" in "\n".join(terminal.grid.rows()),
+                           "live stdout and stderr before the command exits")
+            terminal.expect_body("● $ printf")
+            assert not fixture.detail_started.is_set(), terminal.dump()
+            assert "stdout: first output" not in "\n".join(terminal.grid.rows()), terminal.dump()
+            terminal.send("\x0f")
+            terminal.until(lambda: "first output" in "\n".join(terminal.grid.rows())
+                           and "[REDACTED]" in "\n".join(terminal.grid.rows())
+                           and "Ctrl+O свернуть вывод" in terminal.grid.rows()[-1],
+                           "expansion while the command is running")
+            assert "pty-router-fixture" not in terminal.text(mark), terminal.dump()
+            terminal.send("\x0f")
+            terminal.until(lambda: "stdout: first output" not in "\n".join(terminal.grid.rows())
+                           and "Ctrl+O подробности" in terminal.grid.rows()[-1],
+                           "collapse while the command is running")
+            (workspace / "release-output").touch()
             terminal.until(fixture.detail_started.is_set, "tool receipt before held model response")
             terminal.until(lambda: "exit 0 · успешно" in "\n".join(terminal.grid.rows())
                            and "first output" in "\n".join(terminal.grid.rows())
+                           and "шаг 2/32" in terminal.grid.rows()[-1]
                            and "Ctrl+O подробности" in terminal.grid.rows()[-1],
                            "compact receipt and expansion hint")
             assert "third output" not in "\n".join(terminal.grid.rows()), terminal.dump()
             terminal.capture("tool_receipt_compact")
             terminal.send("\x0f")
             terminal.until(lambda: "third output" in "\n".join(terminal.grid.rows())
+                           and "fourth output" in "\n".join(terminal.grid.rows())
                            and "Ctrl+O свернуть вывод" in terminal.grid.rows()[-1],
                            "expanded command receipt")
             terminal.capture("tool_receipt_expanded")
