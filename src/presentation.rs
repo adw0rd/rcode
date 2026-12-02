@@ -30,6 +30,9 @@ fn tool_heading(name: &str) -> String {
 /// `load_skill` the skill id with an optional supporting file.
 fn tool_detail(name: &str, args: &Value) -> String {
     let text = |key: &str| args.get(key).and_then(Value::as_str);
+    if name == "run_command" {
+        return inline(text("command").unwrap_or_default(), 100);
+    }
     if name == "load_skill" {
         let skill = text("name").unwrap_or_default();
         return match text("file") {
@@ -113,31 +116,62 @@ fn command_receipt(content: &str, is_error: bool) -> Option<(String, String)> {
     } else {
         "не подтверждено"
     };
-    let mut compact = format!("↳ run_command · {status} · {state}");
+    let mut heading = format!("  ↳ {status} · {state}");
     if truncated {
-        compact.push_str(" · квитанция сокращена");
+        heading.push_str(" · вывод ограничен");
     }
-    let mut expanded = vec![compact.clone()];
-    for key in ["stdout", "stderr"] {
-        let output = value[key].as_str().unwrap_or_default();
+    let (compact, mut expanded) = command_output(
+        heading,
+        value["stdout"].as_str().unwrap_or_default(),
+        value["stderr"].as_str().unwrap_or_default(),
+        false,
+    );
+    if truncated {
+        expanded.push_str("\n  ⚠ Показана сохранённая часть вывода");
+    }
+    Some((compact, expanded))
+}
+
+fn command_output(heading: String, stdout: &str, stderr: &str, running: bool) -> (String, String) {
+    let mut compact = heading.clone();
+    let mut expanded = heading;
+    for (label, output) in [("stdout", stdout), ("stderr", stderr)] {
         if output.is_empty() {
             continue;
         }
-        let label = if key == "stdout" { "stdout" } else { "stderr" };
-        for line in &output_excerpt(output, 2) {
+        let lines = if running {
+            let mut tail: Vec<_> = output.lines().rev().take(2).collect();
+            tail.reverse();
+            let hidden = output.lines().count() - tail.len();
+            let mut lines = Vec::new();
+            if hidden > 0 {
+                lines.push(format!("… ещё {hidden} строк выше"));
+            }
+            lines.extend(tail.into_iter().map(|line| clip(line, 200)));
+            lines
+        } else {
+            output_excerpt(output, 2)
+        };
+        for line in lines {
             compact.push_str(&format!("\n  {label}: {line}"));
         }
-        expanded.push(format!("  {label}:"));
-        expanded.extend(output.split('\n').map(|line| format!("    {line}")));
+        expanded.push_str(&format!("\n  {label}:"));
+        for line in output.lines() {
+            expanded.push_str(&format!("\n    {line}"));
+        }
     }
-    if truncated {
-        expanded.push(
-            "  ⚠ В истории сохранена сокращённая квитанция; полный вывод здесь недоступен".into(),
-        );
-    }
-    // `note` intentionally stays in the full serialized receipt, never in
-    // the repeating human view. The user can expand output without seeing it.
-    Some((compact, expanded.join("\n")))
+    (compact, expanded)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn live_command_output(
+    screen: &crate::screen::Screen,
+    key: &str,
+    stdout: &str,
+    stderr: &str,
+) {
+    let (compact, expanded) = command_output("  ↳ выполняется".into(), stdout, stderr, true);
+    screen.update_command(key, &compact, &expanded, false);
 }
 pub fn tone(text: &str, code: &str, rich: bool) -> String {
     if rich && crate::screen::current().is_none() && std::env::var_os("NO_COLOR").is_none() {
@@ -466,34 +500,56 @@ impl Human {
                 let name = data["name"].as_str().unwrap_or("tool");
                 let args: Value = serde_json::from_str(data["arguments"].as_str().unwrap_or("{}"))
                     .unwrap_or_default();
-                let detail = tool_detail(name, &args);
-                line!(
-                    "{} {}",
-                    tone(&tool_heading(name), "38;5;110", rich),
-                    clip(&detail, 100)
-                );
+                if name == "run_command"
+                    && let Some(screen) = screen
+                    && let Some(key) = data["id"].as_str()
+                {
+                    let command = match crate::tools::command_args(&args) {
+                        Ok((command, _)) => inline(command, usize::MAX),
+                        Err(_) => tool_detail(name, &args),
+                    };
+                    let brief = clip(&command, 110);
+                    let more = if brief.len() < command.len() {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    screen.start_command(
+                        key,
+                        &format!("  ● $ {brief}{more}"),
+                        &format!("  ● $ {command}"),
+                    );
+                } else {
+                    let detail = tool_detail(name, &args);
+                    line!(
+                        "{} {}",
+                        tone(&tool_heading(name), "38;5;110", rich),
+                        clip(&detail, 100)
+                    );
+                }
             }
             "tool_result" => {
                 let error = data["is_error"] == true;
                 let content = data["content"].as_str().unwrap_or_default();
                 let name = data["name"].as_str().unwrap_or_default();
                 if name == "run_command" {
-                    if let Some((compact, expanded)) = command_receipt(content, error) {
-                        if let Some(screen) = screen {
+                    let (compact, expanded) =
+                        command_receipt(content, error).unwrap_or_else(|| {
+                            let status = if error {
+                                format!("  ↳ ошибка · {}", inline(content, 200))
+                            } else {
+                                "  ↳ статус неизвестен".to_owned()
+                            };
+                            (status.clone(), status)
+                        });
+                    if let Some(screen) = screen {
+                        if !data["id"].as_str().is_some_and(|key| {
+                            screen.update_command(key, &compact, &expanded, true)
+                        }) {
                             screen.detailed_line(&compact, &expanded);
-                        } else {
-                            for line in expanded.lines() {
-                                line!("{}", ui::safe(line));
-                            }
                         }
-                    } else if error {
-                        line!(
-                            "{} {}",
-                            tone("    ↳ ошибка", "31", rich),
-                            clip(content, 200)
-                        );
                     } else {
-                        line!("    ↳ run_command · статус неизвестен");
+                        line!("{}", ui::safe(&expanded));
                     }
                 } else if error {
                     line!("{}", tone("    ↳ ошибка", "31", rich));
@@ -567,11 +623,16 @@ impl Human {
                     line!("{}", tone(&ui::safe(line), color, rich));
                 }
             }
-            "error" => line!(
-                "{} {}",
-                tone("✗", "31", rich),
-                ui::safe(data["message"].as_str().unwrap_or_default())
-            ),
+            "error" => {
+                if let Some(screen) = screen {
+                    screen.interrupt_commands();
+                }
+                line!(
+                    "{} {}",
+                    tone("✗", "31", rich),
+                    ui::safe(data["message"].as_str().unwrap_or_default())
+                );
+            }
             "warning" => line!(
                 "{} {}",
                 tone("!", "33", rich),
@@ -834,22 +895,19 @@ mod tests {
         })
         .to_string();
         let (compact, expanded) = command_receipt(&receipt, true).unwrap();
-        assert!(
-            compact.contains("run_command · exit 2 · ошибка"),
-            "{compact}"
-        );
+        assert!(compact.contains("exit 2 · ошибка"), "{compact}");
         assert!(
             compact.contains("Подтвердите действие флагом --yes"),
             "{compact}"
         );
-        assert!(compact.contains("квитанция сокращена"), "{compact}");
+        assert!(compact.contains("вывод ограничен"), "{compact}");
         assert!(
             !compact.contains("SHELL_NOTE") && !compact.contains("undo"),
             "{compact}"
         );
         assert!(expanded.contains("generated third"), "{expanded}");
         assert!(
-            expanded.contains("полный вывод здесь недоступен"),
+            expanded.contains("Показана сохранённая часть вывода"),
             "{expanded}"
         );
         assert!(
@@ -872,7 +930,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        assert!(unavailable.contains("квитанция сокращена"), "{unavailable}");
+        assert!(unavailable.contains("вывод ограничен"), "{unavailable}");
 
         let screen = crate::screen::Screen::test_screen();
         Human::new(true).emit_to(

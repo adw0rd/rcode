@@ -83,7 +83,11 @@ pub struct Panel {
 enum History {
     Plain(String),
     Markdown(markdown::Markdown),
-    Detailed { compact: String, expanded: String },
+    Detailed {
+        compact: String,
+        expanded: String,
+        pending: Option<String>,
+    },
 }
 impl History {
     fn source(&self) -> &str {
@@ -95,7 +99,11 @@ impl History {
     }
     fn size(&self) -> usize {
         match self {
-            Self::Detailed { compact, expanded } => compact.len() + expanded.len(),
+            Self::Detailed {
+                compact,
+                expanded,
+                pending,
+            } => compact.len() + expanded.len() + pending.as_ref().map_or(0, String::len),
             _ => self.source().len(),
         }
     }
@@ -113,6 +121,7 @@ struct State {
     panel: Option<Panel>,
     mode: Mode,
     phase: Option<(String, Instant)>,
+    turn_step: Option<(u32, u32)>,
     scroll: usize,
     anchor: Option<usize>,
     cancel: CancellationToken,
@@ -125,7 +134,9 @@ struct State {
     selection: Option<TextSelection>,
     copy_hint: Option<String>,
     draft: String,
-    queued: Vec<String>,
+    draft_recalled: bool,
+    queued: VecDeque<String>,
+    steer_claimed: bool,
     details_expanded: bool,
     details_available: bool,
 }
@@ -159,6 +170,35 @@ pub struct Screen {
     tx: mpsc::Sender<io::Result<Inbound>>,
     clipboard_tx: mpsc::SyncSender<String>,
     clipboard_rx: Mutex<Option<mpsc::Receiver<String>>>,
+}
+
+/// Пока реплика сохраняется в сессии, её нельзя вернуть в редактор.
+/// Любой выход без commit восстанавливает реплику в голове очереди.
+pub(crate) struct SteerClaim<'a> {
+    screen: &'a Screen,
+    text: Option<String>,
+}
+
+impl SteerClaim<'_> {
+    pub(crate) fn text(&self) -> &str {
+        self.text.as_deref().expect("активная реплика")
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.text = None;
+        self.screen.change(|s| s.steer_claimed = false);
+    }
+}
+
+impl Drop for SteerClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(text) = self.text.take() {
+            self.screen.change(|s| {
+                s.queued.push_front(text);
+                s.steer_claimed = false;
+            });
+        }
+    }
 }
 pub struct SessionGuard {
     screen: Arc<Screen>,
@@ -228,6 +268,7 @@ impl Screen {
                 panel: None,
                 mode: Mode::Busy,
                 phase: None,
+                turn_step: None,
                 scroll: 0,
                 anchor: None,
                 cancel: CancellationToken::new(),
@@ -240,7 +281,9 @@ impl Screen {
                 selection: None,
                 copy_hint: None,
                 draft: String::new(),
-                queued: Vec::new(),
+                draft_recalled: false,
+                queued: VecDeque::new(),
+                steer_claimed: false,
                 details_expanded: false,
                 details_available: false,
             }),
@@ -412,14 +455,95 @@ impl Screen {
         self.append(&format!("{text}\n"));
     }
     pub fn detailed_line(&self, compact: &str, expanded: &str) {
-        let compact = ui::safe(compact);
-        let expanded = ui::safe(expanded);
+        self.push_detail(History::Detailed {
+            compact: ui::safe(compact),
+            expanded: ui::safe(expanded),
+            pending: None,
+        });
+    }
+    fn push_detail(&self, entry: History) {
         self.change(|s| {
-            s.markdown_active = None;
-            s.bytes = s.bytes.saturating_add(compact.len() + expanded.len());
-            s.history.push_back(History::Detailed { compact, expanded });
+            if s.history.back().is_some_and(History::is_empty) {
+                s.history.pop_back();
+            }
+            s.bytes += entry.size();
+            s.history.push_back(entry);
             s.details_available = true;
             s.trim_history();
+        });
+    }
+    pub(crate) fn start_command(&self, key: &str, short_heading: &str, full_heading: &str) {
+        self.push_detail(History::Detailed {
+            compact: format!("{short_heading}\n  ↳ ожидает запуска"),
+            expanded: format!("{full_heading}\n  ↳ ожидает запуска"),
+            pending: Some(key.to_owned()),
+        });
+    }
+    pub(crate) fn update_command(
+        &self,
+        key: &str,
+        compact: &str,
+        expanded: &str,
+        done: bool,
+    ) -> bool {
+        let mut updated = false;
+        self.change(|s| {
+            let Some(History::Detailed {
+                compact: current_compact,
+                expanded: current_expanded,
+                pending,
+            }) = s.history.iter_mut().rev().find(
+                |entry| matches!(entry, History::Detailed { pending: Some(id), .. } if id == key),
+            )
+            else {
+                return;
+            };
+            let previous = current_compact.len() + current_expanded.len() + key.len();
+            for (text, output) in [
+                (&mut *current_compact, compact),
+                (&mut *current_expanded, expanded),
+            ] {
+                if let Some(heading_end) = text.find('\n') {
+                    text.truncate(heading_end + 1);
+                }
+                text.push_str(&ui::safe(output));
+            }
+            if done {
+                *pending = None;
+            }
+            s.bytes = s.bytes.saturating_sub(previous)
+                + current_compact.len()
+                + current_expanded.len()
+                + pending.as_ref().map_or(0, String::len);
+            s.trim_history();
+            updated = true;
+        });
+        updated
+    }
+    pub(crate) fn interrupt_commands(&self) {
+        self.change(|s| {
+            for entry in &mut s.history {
+                let size = entry.size();
+                if let History::Detailed {
+                    compact,
+                    expanded,
+                    pending,
+                } = entry
+                    && pending.take().is_some()
+                {
+                    for text in [compact, expanded] {
+                        let mut lines = text.splitn(3, '\n');
+                        let heading = lines.next().unwrap_or_default();
+                        let status = lines.next().unwrap_or_default();
+                        let start = heading.len() + 1;
+                        text.replace_range(
+                            start..start + status.len(),
+                            "  ↳ результат не подтверждён",
+                        );
+                    }
+                    s.bytes = s.bytes.saturating_sub(size) + entry.size();
+                }
+            }
         });
     }
     pub fn busy(&self, label: &str) {
@@ -435,50 +559,56 @@ impl Screen {
     pub fn pause(&self) {
         self.change(|s| s.phase = None);
     }
-    /// Забирает сообщения, набранные во время хода; незафиксированный
-    /// черновик тоже уходит в очередь, чтобы ввод не терялся.
-    pub fn take_queue(&self) -> Vec<String> {
-        let out = std::cell::RefCell::new(Vec::new());
-        self.change(|s| {
-            let mut queued = std::mem::take(&mut s.queued);
-            if !s.draft.is_empty() {
-                queued.push(std::mem::take(&mut s.draft));
-            }
-            out.borrow_mut().extend(queued);
-        });
-        out.into_inner()
+    pub(crate) fn set_turn_step(&self, step: Option<(u32, u32)>) {
+        self.change(|s| s.turn_step = step);
     }
-    /// Возвращает копию первой готовой реплики из `queued` для mid-turn steering,
-    /// не трогая `draft` и не удаляя реплику до успешного сохранения в сессии.
-    /// Останавливается на активной панели, slash-командах, `!shell` и вложениях.
-    pub fn peek_steer_next(&self) -> Option<String> {
-        let out = std::cell::RefCell::new(None);
+    /// Забирает сообщения и обычный черновик после хода.
+    pub fn take_queue(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
         self.change(|s| {
-            if s.panel.is_some() {
+            out = std::mem::take(&mut s.queued).into();
+            if !s.draft_recalled && !s.draft.is_empty() {
+                out.push(std::mem::take(&mut s.draft));
+            }
+            if s.mode == Mode::Busy {
+                s.mode = Mode::Transition;
+            }
+        });
+        out
+    }
+    pub(crate) fn take_recalled_draft(&self) -> Option<String> {
+        let mut draft = None;
+        self.change(|s| {
+            if std::mem::take(&mut s.draft_recalled) {
+                draft = Some(std::mem::take(&mut s.draft));
+            }
+        });
+        draft
+    }
+
+    /// Резервирует первую готовую реплику для уточнения текущего хода.
+    /// Останавливается на активной панели, slash-командах, `!shell` и вложениях.
+    pub(crate) fn claim_steer_next(&self) -> Option<SteerClaim<'_>> {
+        let mut text = None;
+        self.change(|s| {
+            if s.panel.is_some() || s.steer_claimed {
                 return;
             }
-            while s.queued.first().is_some_and(|item| item.trim().is_empty()) {
-                s.queued.remove(0);
+            while s.queued.front().is_some_and(|item| item.trim().is_empty()) {
+                s.queued.pop_front();
             }
-            if let Some(first) = s.queued.first()
-                && is_steerable_user_text(first)
+            if s.queued
+                .front()
+                .is_some_and(|item| is_steerable_user_text(item))
             {
-                *out.borrow_mut() = Some(first.clone());
+                text = s.queued.pop_front();
+                s.steer_claimed = true;
             }
         });
-        out.into_inner()
-    }
-    /// Удаляет голову `queued` после успешного сохранения steering-реплики,
-    /// только если голова совпадает с зафиксированной строкой.
-    pub fn pop_steer_front(&self, expected: &str) -> bool {
-        let popped = std::cell::Cell::new(false);
-        self.change(|s| {
-            if s.queued.first().is_some_and(|head| head == expected) {
-                s.queued.remove(0);
-                popped.set(true);
-            }
-        });
-        popped.get()
+        text.map(|text| SteerClaim {
+            screen: self,
+            text: Some(text),
+        })
     }
     pub fn bind_cancel(&self, token: CancellationToken) {
         self.change(|s| s.cancel = token);
@@ -773,7 +903,7 @@ impl Screen {
     }
     #[cfg(test)]
     pub(crate) fn push_queued_for_test(&self, text: impl Into<String>) {
-        self.change(|s| s.queued.push(text.into()));
+        self.change(|s| s.queued.push_back(text.into()));
     }
     #[cfg(test)]
     pub(crate) fn set_draft_for_test(&self, text: impl Into<String>) {
@@ -788,7 +918,9 @@ impl Screen {
             .map(|entry| match entry {
                 History::Plain(text) => text.as_str(),
                 History::Markdown(doc) => doc.source().trim_end_matches('\n'),
-                History::Detailed { compact, expanded } => {
+                History::Detailed {
+                    compact, expanded, ..
+                } => {
                     if state.details_expanded {
                         expanded
                     } else {
@@ -1186,7 +1318,7 @@ fn clip(text: &str, width: usize) -> String {
     }
     out
 }
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return vec![String::new()];
     }
@@ -1388,7 +1520,9 @@ fn transcript(s: &State, width: usize) -> Vec<(String, Option<markdown::Row>)> {
                     .iter()
                     .map(|row| (row.text(), Some(row.clone()))),
             ),
-            History::Detailed { compact, expanded } => {
+            History::Detailed {
+                compact, expanded, ..
+            } => {
                 let text = if s.details_expanded {
                     expanded
                 } else {
@@ -1409,10 +1543,28 @@ fn transcript(s: &State, width: usize) -> Vec<(String, Option<markdown::Row>)> {
     }
     rows
 }
+fn busy_panel_height(s: &State, available: usize) -> usize {
+    let fixed = 3 + usize::from(!s.draft.is_empty()) + usize::from(!s.queued.is_empty());
+    let previews = s
+        .queued
+        .len()
+        .min(3)
+        .min(available.saturating_sub(fixed + 1));
+    fixed + previews
+}
+
+fn busy_row(prefix: &str, text: &str, width: usize) -> String {
+    let inner = width.saturating_sub(4 + UnicodeWidthStr::width(prefix));
+    let shown = clip(&flat(text), inner);
+    let padding = inner - UnicodeWidthStr::width(shown.as_str());
+    format!("│ {prefix}{shown}{} │", " ".repeat(padding))
+}
+
 fn compose(s: &State, width: u16, height: u16) -> Frame {
     let width = usize::from(width.saturating_sub(1));
     let height = usize::from(height.max(1));
     let footer_count = footer_rows(height);
+    let available = height.saturating_sub(footer_count);
     let mut panel = s.panel.clone().unwrap_or_else(|| {
         let label = s
             .phase
@@ -1437,50 +1589,49 @@ fn compose(s: &State, width: u16, height: u16) -> Frame {
             " Esc/Ctrl+C — прервать · PgUp/PgDn — история ",
             width.saturating_sub(2),
         );
-        let content = clip(&flat(&label), width.saturating_sub(4));
         let mut rows = vec![
             format!(
                 "╭{title}{}╮",
                 "─".repeat(width.saturating_sub(2 + UnicodeWidthStr::width(title.as_str())))
             ),
-            format!(
-                "│ {content}{} │",
-                " ".repeat(width.saturating_sub(4 + UnicodeWidthStr::width(content.as_str())))
-            ),
+            busy_row("", &label, width),
         ];
-        // Черновик и очередь: то, что пользователь набирает во время хода.
-        let draft = s.draft.replace('\n', " ⏎ ");
-        if !draft.is_empty() {
-            let shown = clip(&draft, width.saturating_sub(6));
-            rows.push(format!(
-                "│ ▸ {}{} │",
-                shown,
-                " ".repeat(width.saturating_sub(6 + UnicodeWidthStr::width(shown.as_str())))
-            ));
+        if !s.draft.is_empty() {
+            rows.push(busy_row("▸ ", &s.draft.replace('\n', " ⏎ "), width));
         }
         if !s.queued.is_empty() {
-            let note = clip(
-                &format!("в очереди: {} · Enter добавит ещё", s.queued.len()),
-                width.saturating_sub(6),
-            );
-            rows.push(format!(
-                "│ {}{} │",
-                note,
-                " ".repeat(width.saturating_sub(4 + UnicodeWidthStr::width(note.as_str())))
+            let action = if s.draft.is_empty() {
+                "↑ вернуть"
+            } else {
+                "Enter добавить"
+            };
+            rows.push(busy_row(
+                "",
+                &format!("в очереди: {} · {action}", s.queued.len()),
+                width,
             ));
+            let previews = busy_panel_height(s, available) - rows.len() - 1;
+            for text in s.queued.iter().skip(s.queued.len() - previews) {
+                rows.push(busy_row("· ", &text.replace('\n', " ⏎ "), width));
+            }
         }
         rows.push(format!(
             "╰{hint}{}╯",
             "─".repeat(width.saturating_sub(2 + UnicodeWidthStr::width(hint.as_str())))
         ));
+        let mut styles = vec![Paint::Muted; rows.len()];
+        styles[0] = Paint::Border;
+        styles[1] = Paint::Normal;
+        if !s.draft.is_empty() {
+            styles[2] = Paint::Normal;
+        }
         Panel {
             rows,
-            styles: vec![Paint::Border, Paint::Normal, Paint::Muted],
+            styles,
             cursor: None,
             mode: Mode::Busy,
         }
     });
-    let available = height.saturating_sub(footer_count);
     let panel_count = panel.rows.len().min(available);
     let panel_offset = panel.rows.len().saturating_sub(panel_count);
     let body_count = available.saturating_sub(panel_count);
@@ -1557,10 +1708,32 @@ fn compose(s: &State, width: u16, height: u16) -> Frame {
     let first_width = width
         .checked_sub(version_width)
         .map_or(width, |remaining| remaining.saturating_sub(2));
-    let status = status(&s.footer, &s.balance_label, width, scroll, first_width);
+    // Keep interactive hints and progress visible when the context segment needs to shrink.
+    let mut suffix = String::new();
+    if let Some((current, limit)) = s.turn_step
+        && width >= 28
+    {
+        suffix.push_str(&format!(" · шаг {current}/{limit}"));
+    }
+    if s.details_available && width >= 60 {
+        suffix.push_str(match (s.details_expanded, width >= 90) {
+            (true, true) => " · Ctrl+O свернуть вывод",
+            (true, false) => " · Ctrl+O свернуть",
+            (false, true) => " · Ctrl+O подробности",
+            (false, false) => " · Ctrl+O детали",
+        });
+    }
+    let context_width = width.saturating_sub(UnicodeWidthStr::width(suffix.as_str()));
+    let status = status(
+        &s.footer,
+        &s.balance_label,
+        context_width,
+        scroll,
+        first_width,
+    );
     if footer_count == 2 {
         rows[height - 2] = status[0].clone();
-        rows[height - 1] = status[1].clone();
+        rows[height - 1] = (format!("{}{}", status[1].0.trim_end(), suffix), status[1].1);
     } else if footer_count == 1 {
         rows[height - 1] = status[0].clone();
     }
@@ -1592,37 +1765,6 @@ fn compose(s: &State, width: u16, height: u16) -> Frame {
         let left = clip(row, first_width);
         let padding = width - UnicodeWidthStr::width(left.as_str()) - version_width;
         *row = format!("{left}{}{version}", " ".repeat(padding));
-    }
-    if s.details_available && footer_count > 0 && width >= 90 {
-        let hint = if s.details_expanded {
-            "Ctrl+O свернуть вывод"
-        } else {
-            "Ctrl+O подробности"
-        };
-        let row = &mut rows[height - 1].0;
-        *row = clip(&format!("{row} · {hint}"), width);
-    }
-    if s.details_available && footer_count > 0 && (60..90).contains(&width) {
-        let percent = s.footer.context_percent();
-        let unit = if s.footer.context_tokens {
-            "~ток."
-        } else {
-            "лок."
-        };
-        let hint = if s.details_expanded {
-            "Ctrl+O свернуть"
-        } else {
-            "Ctrl+O детали"
-        };
-        let row = &mut rows[height - 1].0;
-        *row = clip(
-            &format!(
-                "Контекст {percent}% {unit} · ↑{} ↓{} ток. · {hint}",
-                num(s.footer.input_tokens),
-                num(s.footer.output_tokens)
-            ),
-            width,
-        );
     }
     let cursor = panel.cursor.and_then(|(row, col)| {
         if row < panel_offset || row >= panel_offset + panel_count || width == 0 {
@@ -1803,7 +1945,11 @@ fn render(frame: &Frame) -> io::Result<()> {
 fn history_viewport_rows(s: &State, height: u16) -> usize {
     let height = height.max(1) as usize;
     let available = height.saturating_sub(footer_rows(height));
-    let panel = s.panel.as_ref().map_or(3, |p| p.rows.len()).min(available);
+    let panel = s
+        .panel
+        .as_ref()
+        .map_or_else(|| busy_panel_height(s, available), |p| p.rows.len())
+        .min(available);
     available.saturating_sub(panel)
 }
 fn maximum_scroll(s: &State, width: u16, height: u16) -> usize {
@@ -1815,7 +1961,9 @@ fn maximum_scroll(s: &State, width: u16, height: u16) -> usize {
         .map(|entry| match entry {
             History::Plain(text) => wrap(text, width).len(),
             History::Markdown(doc) => doc.rows(width).len(),
-            History::Detailed { compact, expanded } => {
+            History::Detailed {
+                compact, expanded, ..
+            } => {
                 let text = if s.details_expanded {
                     expanded
                 } else {
@@ -1967,10 +2115,16 @@ fn route_at_size(screen: &Screen, event: Event, (width, height): (u16, u16)) {
                                 {
                                     if !s.draft.is_empty() {
                                         let text = std::mem::take(&mut s.draft);
-                                        s.queued.push(text);
+                                        s.queued.push_back(text);
                                     }
                                 }
                                 KeyCode::Enter => s.draft.push('\n'),
+                                KeyCode::Up if k.modifiers.is_empty() && s.draft.is_empty() => {
+                                    if let Some(text) = s.queued.pop_back() {
+                                        s.draft = text;
+                                        s.draft_recalled = true;
+                                    }
+                                }
                                 KeyCode::Char(ch)
                                     if !k.modifiers.contains(KeyModifiers::CONTROL) =>
                                 {
@@ -1981,6 +2135,9 @@ fn route_at_size(screen: &Screen, event: Event, (width, height): (u16, u16)) {
                                 }
                                 _ => {}
                             }
+                        }
+                        if s.draft.is_empty() {
+                            s.draft_recalled = false;
                         }
                     }
                 }
@@ -2065,6 +2222,7 @@ fn route_at_size(screen: &Screen, event: Event, (width, height): (u16, u16)) {
                 s.selection = None;
                 s.copy_hint = None;
                 if s.mode == Mode::Busy {
+                    deliver = false;
                     s.draft
                         .push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
                 }
@@ -3232,6 +3390,51 @@ mod tests {
     }
 
     #[test]
+    fn busy_queue_previews_recent_entries_above_the_footer() {
+        let screen = Screen::test_screen();
+        for text in ["первое", "второе", "третье", "!команда\nпродолжение"]
+        {
+            screen.push_queued_for_test(text);
+        }
+        let state = screen.state.lock().unwrap();
+        let frame = compose(&state, 36, 10);
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|(row, _)| row.contains("в очереди: 4 · ↑ вернуть"))
+        );
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|(row, _)| row.contains("!команда ⏎ продолжение"))
+        );
+        assert!(!frame.rows.iter().any(|(row, _)| row.contains("первое")));
+        assert!(frame.rows[9].0.contains("Контекст"));
+    }
+
+    #[test]
+    fn busy_queue_recall_uses_only_an_empty_draft_and_removes_only_the_tail() {
+        let screen = Screen::test_screen();
+        screen.push_queued_for_test("первое уточнение");
+        screen.push_queued_for_test("последнее уточнение");
+        screen.set_draft_for_test("другой черновик");
+        let up = Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        route_at_size(&screen, up.clone(), (80, 24));
+        assert_eq!(screen.state.lock().unwrap().draft, "другой черновик");
+        screen.set_draft_for_test("");
+        route_at_size(&screen, up, (80, 24));
+        assert_eq!(screen.state.lock().unwrap().draft, "последнее уточнение");
+        assert_eq!(screen.take_queue(), ["первое уточнение"]);
+        assert_eq!(
+            screen.take_recalled_draft().as_deref(),
+            Some("последнее уточнение")
+        );
+        assert!(screen.take_recalled_draft().is_none());
+    }
+
+    #[test]
     fn steer_queue_preserves_draft_fifo_commands_and_image_attachments() {
         assert!(is_steerable_user_text("уточни обработку ошибок"));
         assert!(is_steerable_user_text(
@@ -3255,20 +3458,16 @@ mod tests {
         screen.push_queued_for_test("/compact");
         screen.push_queued_for_test("после команды");
 
-        // Leading whitespace is dropped; peek does not remove the item until pop_steer_front.
-        assert_eq!(
-            screen.peek_steer_next(),
-            Some("первое уточнение".to_owned())
-        );
-        assert_eq!(
-            screen.peek_steer_next(),
-            Some("первое уточнение".to_owned())
-        );
-        assert!(!screen.pop_steer_front("чужой текст"));
-        assert!(screen.pop_steer_front("первое уточнение"));
+        let claim = screen.claim_steer_next().unwrap();
+        assert_eq!(claim.text(), "первое уточнение");
+        assert!(screen.claim_steer_next().is_none());
+        drop(claim);
+        let claim = screen.claim_steer_next().unwrap();
+        assert_eq!(claim.text(), "первое уточнение");
+        claim.commit();
 
         // Stops at /compact so FIFO order with "после команды" and unfinished draft is preserved!
-        assert_eq!(screen.peek_steer_next(), None);
+        assert!(screen.claim_steer_next().is_none());
         assert_eq!(
             screen.take_queue(),
             vec![
@@ -3277,5 +3476,39 @@ mod tests {
                 "недопечатанный черновик".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn busy_queue_cannot_recall_an_entry_while_it_is_claimed_for_steering() {
+        let screen = Screen::test_screen();
+        screen.push_queued_for_test("одно уточнение");
+        let claim = screen.claim_steer_next().unwrap();
+        route_at_size(
+            &screen,
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            (80, 24),
+        );
+        assert!(screen.state.lock().unwrap().draft.is_empty());
+        drop(claim);
+        assert_eq!(screen.take_queue(), ["одно уточнение"]);
+    }
+
+    #[test]
+    fn busy_queue_recalled_draft_consumes_paste_once() {
+        let screen = Screen::test_screen();
+        screen.push_queued_for_test("вернуть");
+        route_at_size(
+            &screen,
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            (80, 24),
+        );
+        route_at_size(&screen, Event::Paste(" вставку\r\n".into()), (80, 24));
+        assert!(screen.take_queue().is_empty());
+        assert_eq!(
+            screen.take_recalled_draft().as_deref(),
+            Some("вернуть вставку\n")
+        );
+        screen.set_panel(editor());
+        assert!(screen.event_timeout(Duration::ZERO).unwrap().is_none());
     }
 }

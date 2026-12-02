@@ -2165,7 +2165,7 @@ fn help(registry: &crate::commands::CommandRegistry, events: &Events) {
         );
     }
     out.push_str(
-        "\n/model [ID] | /model [провайдер] [ID] · /effort [уровень] · /thinking [auto|on|off]\n/advisor [status|off|СЕЛЕКТОР] — модель-советник · /review-model status|same|ПРОВАЙДЕР МОДЕЛЬ\n/final-review on|off|status — включить ревью для следующих ходов этого запуска\n/resume [ID|latest] · /permissions [ask|auto-edit|full-access]\n/sandbox [status|off|workspace-write|read-only|network on|off] — OS-песочница shell модели\n/export [\"путь.md\"] — сохранённый диалог и отдельные ревью в Markdown\n/attach \"путь.png\" [запрос] — изображение; также можно вставить путь к PNG/JPEG/TIFF\n/agents [ID] — задачи и результаты субагентов; ID можно сократить\n/skills — найденные скиллы и стоимость каталога · /skill ID [запрос] — явно выбрать скилл\n/memory [status|show|log|undo|rm|on|off] — межсессионная память и ревизии\n/btw <вопрос> — быстрый вопрос по контексту без инструментов и записи в историю\nВвод: / меню · Tab дополнение · ↑↓ выбор/история · Shift+Enter / Alt+Enter / Ctrl+J новая строка · Enter в ходе — дорулить задачу\nМышь: колесо — история; выделение — копирование; Ctrl+C копирует выделение; Esc снимает.\nCtrl+O раскрыть/свернуть вывод команд в полноэкранном интерфейсе\nCtrl+C отменить без выделения · Ctrl+D выход · Esc закрыть меню\nФинальное ревью выключено по умолчанию; это отдельный запрос к выбранной модели без инструментов.\nИзменения файлов — через diff/подтверждение; full-access выполняет файлы и shell без запросов.",
+        "\n/model [ID] | /model [провайдер] [ID] · /effort [уровень] · /thinking [auto|on|off]\n/advisor [status|off|СЕЛЕКТОР] — модель-советник · /review-model status|same|ПРОВАЙДЕР МОДЕЛЬ\n/final-review on|off|status — включить ревью для следующих ходов этого запуска\n/resume [ID|latest] · /permissions [ask|auto-edit|full-access]\n/sandbox [status|off|workspace-write|read-only|network on|off] — OS-песочница shell модели\n/export [\"путь.md\"] — сохранённый диалог и отдельные ревью в Markdown\n/attach \"путь.png\" [запрос] — изображение; также можно вставить путь к PNG/JPEG/TIFF\n/agents [ID] — задачи и результаты субагентов; ID можно сократить\n/skills — найденные скиллы и стоимость каталога · /skill ID [запрос] — явно выбрать скилл\n/memory [status|show|log|undo|rm|on|off] — межсессионная память и ревизии\n/btw <вопрос> — быстрый вопрос по контексту без инструментов и записи в историю\nВвод: / меню · Tab дополнение · ↑↓ выбор/история · Shift+Enter / Alt+Enter / Ctrl+J новая строка · Enter в ходе — дорулить задачу\nМышь: колесо — история; выделение — копирование; Ctrl+C копирует выделение; Esc снимает.\nTUI · Ctrl+R поиск по истории · Ctrl+S черновик · Ctrl+O вывод команд · /diff просмотр патча\nCtrl+C отменить без выделения · Ctrl+D выход · Esc закрыть меню\nФинальное ревью выключено по умолчанию; это отдельный запрос к выбранной модели без инструментов.\nИзменения файлов — через diff/подтверждение; full-access выполняет файлы и shell без запросов.",
     );
     notice!("{out}");
 }
@@ -3199,7 +3199,23 @@ pub(crate) async fn run(
                     Ok(())
                 },
                 "/cost"=>{cost(session,events);Ok(())},
-                "/diff"=>{notice!("{}",ui::safe(&tools.diff()?));Ok(())},
+                "/diff"=>{
+                    events.refresh_keys(store)?;
+                    if crate::screen::current().is_some() {
+                        let diff=tools.diff_report()?;
+                        if diff.files.is_empty() {
+                            notice!("{}",ui::safe(&events.redact(&diff.into_text())));
+                        } else {
+                            if !diff.notes.is_empty() {
+                                notice!("{}",ui::safe(&events.redact(diff.notes.trim_end())));
+                            }
+                            terminal::browse_diff(&diff.files,|text|events.redact(text))?;
+                        }
+                    } else {
+                        notice!("{}",ui::safe(&events.redact(&tools.diff()?)));
+                    }
+                    Ok(())
+                },
                 "/undo"=>{let text=tools.undo()?;notice!("{}",ui::safe(&text));let mut message=Message::user(format!("Пользователь выполнил /undo: {text}. Перечитай файлы перед изменениями."));message.provider_meta=Some(ProviderMeta{kind:"rcode_runtime".into(),data:json!({"undo":true})});session.messages.push(message);session.save(store)},
                 "/compact"=>{events.refresh_keys(store)?;let saved=session.compact_within_redacted(&budget,&events.secret_snapshot())?;session.save(store)?;notice!("✓ История сокращена на {saved} {}",budget.unit_label());Ok(())},
                 "/clear"|"/new"=>{
