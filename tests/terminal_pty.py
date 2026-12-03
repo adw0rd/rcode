@@ -1009,6 +1009,31 @@ def main(binary):
             phase("history complete")
 
             requests_before = len(fixture.recorded())
+            terminal.send("draft\x01\x06\x1b[200~history_000\x1b[201~")
+            terminal.until(lambda: any("Поиск по диалогу" in row for row in terminal.grid.rows()),
+                           "Ctrl+F opens transcript search")
+            terminal.until(lambda: any("HISTORY_000" in row for row in terminal.grid.rows()[:-4])
+                           and any("1/1" in row for row in terminal.grid.rows()[-4:-2]),
+                           "transcript search jumps to a case-insensitive match")
+            terminal.send("\r")
+            terminal.until(lambda: terminal.grid.rows()[-4].strip("│ ") == "draft"
+                           and terminal.grid.col == 2, "Enter keeps the match and restores the draft")
+            terminal.expect_body("HISTORY_000")
+            terminal.send("\x06history_0")
+            terminal.until(lambda: any("Поиск по диалогу · 1/" in row for row in terminal.grid.rows()),
+                           "show the most recent matching transcript row")
+            terminal.send("\x1b[A")
+            terminal.until(lambda: any("Поиск по диалогу · 2/" in row for row in terminal.grid.rows()),
+                           "Up selects the previous matching row")
+            terminal.send("\x1b")
+            terminal.until(lambda: terminal.grid.rows()[-4].strip("│ ") == "draft"
+                           and terminal.grid.col == 2, "Esc restores the editor")
+            terminal.expect_body("HISTORY_000")
+            assert len(fixture.recorded()) == requests_before, "Transcript search sent a request"
+            terminal.send("\x03\x1b[1;5F")
+            terminal.until(terminal.editor_ready, "editor after transcript search")
+
+            requests_before = len(fixture.recorded())
             terminal.send("draft\x01\x12")
             terminal.until(lambda: any("История ввода" in row for row in terminal.grid.rows()),
                            "Ctrl+R opens input history")
@@ -1393,6 +1418,18 @@ def main(binary):
             terminal.until(lambda: "third output" not in "\n".join(terminal.grid.rows())
                            and "Ctrl+O детали" in terminal.grid.rows()[-1],
                            "idle collapse shortcut")
+            terminal.send("\x06fourth output")
+            terminal.until(lambda: any("Ничего не найдено" in row for row in terminal.grid.rows()[-4:-2]),
+                           "search excludes collapsed command output")
+            terminal.send("\x0f")
+            terminal.until(lambda: any("1/1" in row for row in terminal.grid.rows()[-4:-2])
+                           and any(row.strip() == "fourth output" for row in terminal.grid.rows()[:-4]),
+                           "Ctrl+O refreshes search matches and reveals expanded command output")
+            terminal.send("\x1b")
+            terminal.until(terminal.editor_ready, "editor after command output search")
+            terminal.send("\x0f")
+            terminal.until(lambda: "Ctrl+O детали" in terminal.grid.rows()[-1],
+                           "command output collapsed after search")
             terminal.resize(140, 28)
             terminal.until(terminal.editor_ready, "wide composer after detail preview")
 

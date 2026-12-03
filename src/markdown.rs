@@ -32,6 +32,9 @@ pub(crate) struct Span {
 pub(crate) struct Row {
     pub spans: Vec<Span>,
     pub code: bool,
+    pub(crate) wraps_previous: bool,
+    pub(crate) search_prefix: usize,
+    pub(crate) search_suffix: usize,
 }
 impl Row {
     pub fn text(&self) -> String {
@@ -136,9 +139,11 @@ fn wrap(spans: &[Span], continuation: &[Span], width: usize) -> Vec<Row> {
             let n = UnicodeWidthStr::width(g);
             if size + n > width && size > 0 {
                 rows.push(std::mem::take(&mut current));
+                current.wraps_previous = true;
                 // At tiny widths indentation must not consume the entire row.
                 if cells(continuation) + n <= width {
                     current.spans = continuation.to_vec();
+                    current.search_prefix = continuation.iter().map(|span| span.text.len()).sum();
                 }
                 size = cells(&current.spans);
             }
@@ -290,6 +295,7 @@ impl Builder {
                 border,
             )],
             code: true,
+            ..Row::default()
         });
         let lines: Vec<_> = code.split_terminator('\n').collect();
         for line in if lines.is_empty() { vec![""] } else { lines } {
@@ -310,12 +316,19 @@ impl Builder {
                 let mut spans = vec![span("│ ", border)];
                 spans.extend(row.spans);
                 spans.push(span(&format!("{} │", " ".repeat(padding)), border));
-                self.rows.push(Row { spans, code: true });
+                self.rows.push(Row {
+                    spans,
+                    code: true,
+                    wraps_previous: row.wraps_previous,
+                    search_prefix: "│ ".len(),
+                    search_suffix: padding + " │".len(),
+                });
             }
         }
         self.rows.push(Row {
             spans: vec![span(&format!("╰{}╯", "─".repeat(width - 2)), border)],
             code: true,
+            ..Row::default()
         });
     }
     fn table(&mut self, table: Table) {
@@ -397,7 +410,10 @@ impl Builder {
                     spans.extend_from_slice(contents);
                     spans.push(span(&format!("{}│", " ".repeat(pad - left + 1)), border));
                 }
-                self.rows.push(Row { spans, code: false });
+                self.rows.push(Row {
+                    spans,
+                    ..Row::default()
+                });
             }
             if index == 0 {
                 let rule = widths
@@ -407,7 +423,7 @@ impl Builder {
                     .join("┼");
                 self.rows.push(Row {
                     spans: vec![span(&format!("├{rule}┤"), border)],
-                    code: false,
+                    ..Row::default()
                 });
             }
         }
@@ -586,7 +602,7 @@ fn render(source: &str, width: usize) -> Vec<Row> {
                             ..Style::default()
                         },
                     )],
-                    code: false,
+                    ..Row::default()
                 });
                 b.blank();
             }
