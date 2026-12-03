@@ -419,6 +419,15 @@ impl Editor {
             frame.draw(&view, width)?;
             match frame.event()? {
                 Event::Key(key)
+                    if frame.fullscreen()
+                        && key.kind == KeyEventKind::Press
+                        && key.code == KeyCode::Char('f')
+                        && key.modifiers == KeyModifiers::CONTROL =>
+                {
+                    // Keep the editor's input queue across the shortcut and an immediate paste.
+                    search_transcript(&mut frame)?;
+                }
+                Event::Key(key)
                     if key.kind == KeyEventKind::Press
                         && key.code == KeyCode::Char('r')
                         && key.modifiers == KeyModifiers::CONTROL =>
@@ -470,6 +479,73 @@ impl Editor {
         let mut buffer = Buffer::default();
         buffer.insert(text);
         self.history.push(buffer.text);
+    }
+}
+
+fn search_transcript(frame: &mut InlineFrame) -> Result<()> {
+    let screen = frame.screen.as_ref().expect("полноэкранный поиск").clone();
+    let search = screen.transcript_search();
+    let mut query = Buffer::default();
+    let mut position = 0;
+    loop {
+        let (width, height) = terminal::size()?;
+        let (index, count) = search.update(query.text(), position, width);
+        position = index as isize;
+        let cells = usize::from(width.saturating_sub(1));
+        let mut view = View::new();
+        if frame.panel_height(height) >= 3 {
+            let result = match (query.text().is_empty(), count) {
+                (true, _) => String::new(),
+                (false, 0) => " · Ничего не найдено".into(),
+                (false, count) => format!(" · {}/{count}", index + 1),
+            };
+            let label = format!(" Поиск по диалогу{result} · ↑↓ · Enter · Esc ");
+            view.push(border(&label, cells, true), RowStyle::Border, cells);
+        }
+        let prefix = if cells >= 4 { "› " } else { "" };
+        let prefix_width = UnicodeWidthStr::width(prefix);
+        let visible_query = tail(&flat(query.text()), cells.saturating_sub(prefix_width + 1));
+        view.cursor_row = view.rows.len();
+        view.cursor_col = prefix_width + UnicodeWidthStr::width(visible_query.as_str());
+        view.push(format!("{prefix}{visible_query}"), RowStyle::Normal, cells);
+        frame.draw(&view, width)?;
+        match frame.event()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Esc => return Ok(()),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(());
+                }
+                KeyCode::Enter if count > 0 => {
+                    search.confirm();
+                    return Ok(());
+                }
+                KeyCode::Up => position += 1,
+                KeyCode::Down => position -= 1,
+                KeyCode::Backspace => {
+                    query.backspace();
+                    position = 0;
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    query.clear();
+                    position = 0;
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
+                {
+                    query.insert(&ch.to_string());
+                    position = 0;
+                }
+                _ => {}
+            },
+            Event::Paste(text) => {
+                query.insert(&text.replace(['\n', '\r'], " "));
+                position = 0;
+            }
+            Event::Resize(_, _) => frame.resized()?,
+            _ => {}
+        }
     }
 }
 
@@ -1379,6 +1455,8 @@ fn editor_layout(
             " Ctrl+S вернуть черновик "
         } else if state.stashed.is_some() && width >= 45 {
             " Ctrl+R история · Ctrl+S сменить черновик "
+        } else if width >= 62 {
+            " Ctrl+F диалог · Ctrl+R история · Ctrl+S отложить "
         } else if width >= 45 {
             " Ctrl+R история · Ctrl+S отложить "
         } else {

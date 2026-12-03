@@ -124,6 +124,8 @@ struct State {
     turn_step: Option<(u32, u32)>,
     scroll: usize,
     anchor: Option<usize>,
+    search_active: bool,
+    search_row: Option<(u16, usize)>,
     cancel: CancellationToken,
     suspended: usize,
     stop: bool,
@@ -200,6 +202,55 @@ impl Drop for SteerClaim<'_> {
         }
     }
 }
+
+pub(crate) struct TranscriptSearch<'a> {
+    screen: &'a Screen,
+    previous: Option<(usize, Option<usize>)>,
+}
+
+impl TranscriptSearch<'_> {
+    pub(crate) fn update(&self, query: &str, position: isize, width: u16) -> (usize, usize) {
+        let query = flat(query).to_lowercase();
+        let mut result = (0, 0);
+        self.screen.change(|s| {
+            s.search_row = None;
+            if !query.is_empty() {
+                let rows = transcript(s, usize::from(width.saturating_sub(1)));
+                let matches = transcript_matches(&rows, &query);
+                if !matches.is_empty() {
+                    let index = position.rem_euclid(matches.len() as isize) as usize;
+                    let row = matches[matches.len() - 1 - index];
+                    s.anchor = Some(row);
+                    s.search_row = Some((width, row));
+                    result = (index, matches.len());
+                    return;
+                }
+            }
+            if let Some((scroll, anchor)) = self.previous {
+                s.scroll = scroll;
+                s.anchor = anchor;
+            }
+        });
+        result
+    }
+
+    pub(crate) fn confirm(mut self) {
+        self.previous = None;
+    }
+}
+
+impl Drop for TranscriptSearch<'_> {
+    fn drop(&mut self) {
+        self.screen.change(|s| {
+            s.search_active = false;
+            s.search_row = None;
+            if let Some((scroll, anchor)) = self.previous {
+                s.scroll = scroll;
+                s.anchor = anchor;
+            }
+        });
+    }
+}
 pub struct SessionGuard {
     screen: Arc<Screen>,
     workers: Vec<thread::JoinHandle<()>>,
@@ -271,6 +322,8 @@ impl Screen {
                 turn_step: None,
                 scroll: 0,
                 anchor: None,
+                search_active: false,
+                search_row: None,
                 cancel: CancellationToken::new(),
                 suspended: 0,
                 stop: false,
@@ -637,6 +690,15 @@ impl Screen {
             s.scroll = 0;
             s.anchor = None;
         });
+    }
+
+    pub(crate) fn transcript_search(&self) -> TranscriptSearch<'_> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.search_active = true;
+        TranscriptSearch {
+            screen: self,
+            previous: Some((s.scroll, s.anchor)),
+        }
     }
     pub fn context(&self, chars: usize) {
         self.change(|s| s.footer.context_chars = chars);
@@ -1508,18 +1570,48 @@ struct Frame {
     body_count: usize,
     cursor: Option<(usize, usize)>,
 }
-fn transcript(s: &State, width: usize) -> Vec<(String, Option<markdown::Row>)> {
+struct TranscriptRow {
+    text: String,
+    rich: Option<markdown::Row>,
+    wraps_previous: bool,
+}
+
+impl TranscriptRow {
+    fn search_text(&self) -> &str {
+        match &self.rich {
+            Some(row) => &self.text[row.search_prefix..self.text.len() - row.search_suffix],
+            None => &self.text,
+        }
+    }
+}
+
+fn append_wrapped(rows: &mut Vec<TranscriptRow>, text: &str, width: usize) {
+    rows.extend(
+        wrap(text, width)
+            .into_iter()
+            .enumerate()
+            .map(|(index, text)| TranscriptRow {
+                text,
+                rich: None,
+                wraps_previous: index > 0,
+            }),
+    );
+}
+
+fn transcript(s: &State, width: usize) -> Vec<TranscriptRow> {
     let mut rows = Vec::new();
     for entry in &s.history {
         match entry {
             History::Plain(text) => {
-                rows.extend(wrap(text, width).into_iter().map(|text| (text, None)))
+                append_wrapped(&mut rows, text, width);
             }
-            History::Markdown(doc) => rows.extend(
-                doc.rows(width)
-                    .iter()
-                    .map(|row| (row.text(), Some(row.clone()))),
-            ),
+            History::Markdown(doc) => {
+                rows.extend(doc.rows(width).iter().map(|row| TranscriptRow {
+                    text: row.text(),
+                    rich: Some(row.clone()),
+                    wraps_previous: row.wraps_previous,
+                }))
+            }
             History::Detailed {
                 compact, expanded, ..
             } => {
@@ -1529,19 +1621,43 @@ fn transcript(s: &State, width: usize) -> Vec<(String, Option<markdown::Row>)> {
                     compact
                 };
                 for line in text.split('\n') {
-                    rows.extend(wrap(line, width).into_iter().map(|text| (text, None)));
+                    append_wrapped(&mut rows, line, width);
                 }
             }
         }
     }
     if rows
         .last()
-        .is_some_and(|(text, style)| text.is_empty() && style.is_none())
+        .is_some_and(|row| row.text.is_empty() && row.rich.is_none())
         && rows.len() > 1
     {
         rows.pop();
     }
     rows
+}
+
+fn transcript_matches(rows: &[TranscriptRow], query: &str) -> Vec<usize> {
+    let mut matches = Vec::new();
+    let mut line = String::new();
+    let mut starts = Vec::new();
+    let mut start = 0;
+    for (index, row) in rows.iter().enumerate() {
+        starts.push(line.len());
+        line.push_str(&row.search_text().to_lowercase());
+        if rows.get(index + 1).is_some_and(|next| next.wraps_previous) {
+            continue;
+        }
+        matches.extend(
+            line.match_indices(query).map(|(offset, _)| {
+                start + starts.partition_point(|&position| position <= offset) - 1
+            }),
+        );
+        line.clear();
+        starts.clear();
+        start = index + 1;
+    }
+    matches.dedup();
+    matches
 }
 fn busy_panel_height(s: &State, available: usize) -> usize {
     let fixed = 3 + usize::from(!s.draft.is_empty()) + usize::from(!s.queued.is_empty());
@@ -1645,7 +1761,15 @@ fn compose(s: &State, width: u16, height: u16) -> Frame {
         .map(|a| a.min(maximum))
         .unwrap_or_else(|| maximum.saturating_sub(s.scroll.min(maximum)));
     let scroll = maximum.saturating_sub(start);
-    for (i, (line, rich_row)) in history.into_iter().skip(start).take(body_count).enumerate() {
+    for (i, row) in history.into_iter().skip(start).take(body_count).enumerate() {
+        let TranscriptRow {
+            text: line,
+            rich: rich_row,
+            ..
+        } = row;
+        if s.search_row == Some(((width + 1) as u16, start + i)) {
+            selection_ranges.insert(i, 0..UnicodeWidthStr::width(line.as_str()));
+        }
         if let Some(row) = rich_row {
             rich_rows.insert(i, row);
             rows[i] = (line, Paint::Normal);
@@ -2065,7 +2189,7 @@ fn route_at_size(screen: &Screen, event: Event, (width, height): (u16, u16)) {
                         if s.details_available {
                             s.details_expanded = !s.details_expanded;
                         }
-                        deliver = false;
+                        deliver = s.search_active;
                     } else if s.mode == Mode::Busy
                         && (k.code == KeyCode::Esc
                             || (k.code == KeyCode::Char('c')
@@ -3294,7 +3418,7 @@ mod tests {
         // Stepping PageUp on 36x10 must expose EVERY wrapped transcript row in the viewport without skipping a single line.
         let expected_rows: Vec<String> = transcript(&screen.state.lock().unwrap(), 35)
             .into_iter()
-            .map(|(line, _)| line)
+            .map(|row| row.text)
             .filter(|line| !line.is_empty())
             .collect();
         assert!(expected_rows.len() >= 10, "{expected_rows:?}");
@@ -3387,6 +3511,29 @@ mod tests {
             "cursor=({cursor_row}, {cursor_col})"
         );
         assert!(custom_frame.rows[9].0.contains("Контекст"));
+    }
+
+    #[test]
+    fn transcript_search_finds_paths_across_wraps_and_restores_scroll_on_cancel() {
+        let screen = Screen::test_screen();
+        screen.line("обычный текст /каталог/длинное-имя/файл.rs");
+        screen.append_markdown("```text\n/каталог/длинное-имя/файл.rs\n```\n");
+        let width = 16;
+        let search = screen.transcript_search();
+        assert_eq!(
+            search.update("КАТАЛОГ/ДЛИННОЕ-ИМЯ/ФАЙЛ.RS", 0, width),
+            (0, 2)
+        );
+        let latest = screen.state.lock().unwrap().search_row.unwrap().1;
+        assert_eq!(
+            search.update("КАТАЛОГ/ДЛИННОЕ-ИМЯ/ФАЙЛ.RS", 1, width),
+            (1, 2)
+        );
+        assert!(screen.state.lock().unwrap().search_row.unwrap().1 < latest);
+        drop(search);
+        let state = screen.state.lock().unwrap();
+        assert!(state.anchor.is_none());
+        assert!(state.search_row.is_none());
     }
 
     #[test]
