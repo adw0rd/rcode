@@ -215,6 +215,16 @@ impl ContextBudget {
         }
     }
 
+    /// Верхняя граница истории после сжатия. У local порог запуска
+    /// сжатия ниже предела запроса с учётом резерва для инструментов.
+    pub(crate) fn compaction_limit(&self) -> usize {
+        if self.is_tokens() {
+            self.history_limit().saturating_sub(self.reserve())
+        } else {
+            self.threshold()
+        }
+    }
+
     pub fn target(&self) -> usize {
         match self.unit {
             ContextUnit::Chars => 110_000usize.saturating_sub(self.scaled_overhead()),

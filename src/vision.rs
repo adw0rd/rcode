@@ -6,7 +6,7 @@
 //! (`vision.provider`, `vision.model`), ключи — общие с провайдером.
 use crate::{
     config::{ConfigStore, ProviderKind, Settings},
-    images::ImageAttachment,
+    context::ContextBudget,
     local_app,
     protocol::Message,
 };
@@ -63,17 +63,17 @@ pub(crate) fn prompt(user_text: &str) -> String {
     }
 }
 
-/// One-shot generation on the reader model; nothing is stored in the main
-/// session, only the returned text travels into the user's message.
+/// Заменяет вложения текстом только после успешного чтения всей пачки.
 pub(crate) async fn transcribe(
     store: &ConfigStore,
     reader: &Reader,
-    images: &[ImageAttachment],
-    user_text: Option<&str>,
+    message: &mut Message,
+    budget: &ContextBudget,
     events: &crate::app::Events,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<String> {
-    if images.is_empty() {
+) -> Result<()> {
+    let count = message.images.len();
+    if count == 0 {
         bail!("Нет изображений для описания");
     }
     let mut client = match reader.kind {
@@ -150,84 +150,60 @@ pub(crate) async fn transcribe(
     let snapshot = events
         .refresh_and_check_route(store, client.settings())
         .context("Не удалось обновить словарь секретов или проверить маршрут чтения изображений")?;
-    let clean_user_text = match user_text {
-        Some(raw) if !raw.is_empty() => events
-            .frozen_at(&snapshot)
-            .redact_idempotent_checked(raw)
-            .context("Не удалось применить маскирование секретов к подписи изображения")?,
-        _ => String::new(),
-    };
-    let prompt = prompt(&clean_user_text);
-    let no_tools: [crate::protocol::ToolDefinition; 0] = [];
-    let mut descriptions = Vec::with_capacity(images.len());
-    for (index, image) in images.iter().enumerate() {
+    let frozen = events.frozen_at(&snapshot);
+    let caption = frozen
+        .redact_idempotent_checked(message.content.as_deref().unwrap_or_default())
+        .context("Не удалось применить маскирование секретов к подписи изображения")?;
+    let prompt = prompt(&caption);
+    let model = frozen.redact_idempotent_checked(&reader.model)?;
+    let mut result = Message::user(format!(
+        "{caption}\n\n[Изображения описаны моделью «{model}»]\n"
+    ));
+    for (index, image) in message.images.iter().enumerate() {
+        let number = index + 1;
         let mut single = Message::user(&prompt);
-        single.images = vec![image.clone()];
+        single.images.push(image.clone());
         let messages = [single];
         let mut sink = |_: &str| {};
         let completion = tokio::select! {
-            completion = client.complete(&messages, &no_tools, &mut sink) => completion,
+            biased;
             _ = cancel.cancelled() => bail!("Чтение изображения отменено"),
-        }?;
+            completion = client.complete(&messages, &[], &mut sink) => completion,
+        }
+        .with_context(|| format!("Не удалось прочитать изображение {number}/{count}"))?;
         for secret in client.redaction_secrets() {
             events.remember(secret);
         }
-        let raw_text = completion.content.trim();
-        if raw_text.is_empty() {
-            descriptions.push(format!(
-                "Изображение «{}»: модель ничего не вернула.",
-                crate::ui::safe(&events.redact(&image.name))
-            ));
-            continue;
+        let clean = events
+            .redact_checked(completion.content.trim())
+            .context("Не удалось применить маскирование секретов к описанию изображения")?;
+        let description = clean.trim();
+        if description.is_empty() {
+            bail!("Изображение {number}/{count} — модель чтения изображений вернула пустой ответ");
         }
-        let clean_text = events.redact_checked(raw_text).with_context(|| {
-            "Не удалось применить маскирование секретов к описанию изображения"
-        })?;
-        let trimmed = clean_text.trim().to_owned();
-        if trimmed.is_empty() {
-            descriptions.push(format!(
-                "Изображение «{}»: модель ничего не вернула.",
-                crate::ui::safe(&events.redact(&image.name))
-            ));
-            continue;
+        let text = result.content.get_or_insert_default();
+        if index > 0 {
+            text.push_str("\n\n");
         }
-        let header = if images.len() > 1 {
-            format!(
-                "### Изображение {}: {} ({:.1} KiB)\n\n",
-                index + 1,
-                crate::ui::safe(&events.redact(&image.name)),
+        if count > 1 {
+            let name =
+                crate::ui::safe(&events.redact_checked(&image.name)?).replace(['\n', '\t'], " ");
+            text.push_str(&format!(
+                "### Изображение {number}: {name} ({:.1} KiB)\n\n",
                 image.bytes as f64 / 1024.0
-            )
-        } else {
-            String::new()
-        };
-        descriptions.push(format!("{header}{trimmed}"));
+            ));
+        }
+        text.push_str(description);
+        if budget.measure(&result) > budget.compaction_limit() {
+            bail!(
+                "Изображение {number}/{count} — расшифровки не помещаются в контекст основной модели. Отправьте меньше изображений или сократите запрос."
+            );
+        }
     }
-    let _ = events.refresh_keys(store);
-    let description = descriptions.join("\n\n");
-    if description.trim().is_empty() {
-        bail!("Модель чтения изображений вернула пустой ответ");
-    }
-    Ok(description)
-}
-
-/// Rewrites the outgoing user message: images are replaced by the reader's
-/// transcription so a text-only model never receives image parts.
-pub(crate) fn apply_transcription(
-    message: &mut Message,
-    reader: &Reader,
-    description: &str,
-    events: &crate::app::Events,
-) {
-    let raw_prev = message.content.take().unwrap_or_default();
-    let mut text = events.redact_idempotent(&raw_prev);
-    let safe_model = events.redact(&reader.model);
-    text.push_str(&format!(
-        "\n\n[Изображения описаны моделью «{safe_model}»]\n"
-    ));
-    text.push_str(events.redact_idempotent(description.trim()).trim());
-    message.content = Some(text);
+    events.refresh_keys(store)?;
+    message.content = Some(events.redact_checked(result.content.as_deref().unwrap_or_default())?);
     message.images.clear();
+    Ok(())
 }
 
 pub(crate) fn settings_text(settings: &Settings) -> String {

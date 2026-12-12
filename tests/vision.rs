@@ -1,10 +1,10 @@
-//! Сквозные сценарии вспомогательной модели чтения изображений: настоящий
-//! `rcode exec --json` против loopback-fixture. Читатель и основной провайдер
-//! — один kind (custom), fixture различает запросы по наличию изображений и
-//! по полю model. Без внешней сети.
+//! Сквозные сценарии чтения изображений через rcode exec --json.
+//! Локальный HTTP-сервер различает читателя и основную модель по полю model.
 mod support;
 
+use rcode::config::{Settings, write_private_json};
 use serde_json::{Value, json};
+use std::process::Output;
 use support::{Response, Server, text_reply};
 
 fn models_catalog() -> Response {
@@ -51,7 +51,20 @@ impl Sandbox {
     }
 
     fn exec(&self, server: &Server, prompt: &str) -> Output {
-        let base = server.base();
+        self.exec_with(
+            &[
+                "--provider",
+                "openrouter",
+                "--base-url",
+                &server.base(),
+                "--model",
+                "fixture-model",
+            ],
+            prompt,
+        )
+    }
+
+    fn exec_with(&self, args: &[&str], prompt: &str) -> Output {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rcode"));
         command.env_clear();
         for name in ["PATH", "TMPDIR", "SYSTEMROOT"] {
@@ -65,41 +78,16 @@ impl Sandbox {
             .env("RCODE_HOME", &self.state)
             .env("RCODE_CUSTOM_API_KEY", API_KEY)
             .current_dir(&self.project)
-            .args([
-                "--provider",
-                "openrouter",
-                "--base-url",
-                &base,
-                "--model",
-                "fixture-model",
-                "--json",
-                "exec",
-                prompt,
-            ])
+            .args(args)
+            .args(["--json", "exec", prompt])
             .stdin(std::process::Stdio::null())
             .output()
-            .map(|output| Output {
-                status: output.status,
-                stdout: output.stdout,
-                stderr: output.stderr,
-            })
             .unwrap()
     }
 }
 
-struct Output {
-    status: std::process::ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
 fn stdout_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-#[allow(dead_code)]
-fn stderr_text(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 fn events(output: &Output) -> Vec<Value> {
@@ -121,22 +109,10 @@ fn configure(sandbox: &Sandbox, base: &str, vision: Option<(&str, &str)>) {
     if let Some((provider, model)) = vision {
         config["vision"] = json!({"provider": provider, "model": model});
     }
-    let path = sandbox.state.join("config.json");
-    std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    write_private_json(&sandbox.state.join("config.json"), &config).unwrap();
     let credentials =
         json!({"version": 1, "providers": {"custom": API_KEY, "openrouter": API_KEY}});
-    let path = sandbox.state.join("credentials.json");
-    std::fs::write(&path, serde_json::to_string(&credentials).unwrap()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    write_private_json(&sandbox.state.join("credentials.json"), &credentials).unwrap();
 }
 
 fn png_in(sandbox: &Sandbox) -> String {
@@ -255,111 +231,191 @@ fn unconfigured_vision_reports_the_vision_command() {
     );
 }
 
-#[test]
-fn reader_processes_multiple_images_one_by_one() {
-    use std::sync::{Arc, Mutex};
-
-    let request_log = Arc::new(Mutex::new(Vec::new()));
-    let request_log_clone = Arc::clone(&request_log);
-
-    let main = Server::start(move |request, _index| {
+fn reader_server(reply: impl Fn(usize) -> Response + Send + Sync + 'static) -> Server {
+    Server::start(move |request, index| {
+        if request.path.ends_with("/models") {
+            return models_catalog();
+        }
         if !request.is_generation() {
-            if request.path.ends_with("/models") {
-                return models_catalog();
-            }
             return no_reply();
         }
-        let body = request.json();
-        let messages = body["messages"].as_array().unwrap();
-        
-        // Ищем последнее пользовательское сообщение
-        let user = messages
-            .iter()
-            .rev()
-            .find(|message| message["role"] == "user")
-            .cloned()
-            .unwrap_or(Value::Null);
-            
-        let has_images = user["content"]
-            .as_array()
-            .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"));
-
-        if has_images {
-            assert_eq!(body["model"], "vision-reader-model", "запрос читателя");
-            let parts = user["content"].as_array().unwrap();
-            let images: Vec<_> = parts
-                .iter()
-                .filter(|part| part["type"] == "image_url")
-                .collect();
-            
-            // Проверяем, что в одном запросе только одно изображение
-            assert_eq!(images.len(), 1, "в одном запросе должно быть ровно одно изображение");
-            
-            // Логируем запрос
-            let url = images[0]["image_url"]["url"].as_str().unwrap();
-            request_log_clone.lock().unwrap().push(url.to_string());
-            
-            // Возвращаем описание для этого изображения
-            if request_log_clone.lock().unwrap().len() == 1 {
-                text_reply("Первое изображение: тестовое описание 1")
-            } else {
-                text_reply("Второе изображение: тестовое описание 2")
-            }
+        if request.json()["model"] == "vision-reader-model" {
+            reply(index)
         } else {
-            assert_eq!(body["model"], "fixture-model");
-            // Основной ответ должен содержать описания изображений
-            text_reply("Ответ готов с описанием: Первое изображение: тестовое описание 1, Второе изображение: тестовое описание 2")
+            text_reply("Готово")
         }
-    });
+    })
+}
+
+fn run_batch(server: &Server, count: usize) -> (Output, Vec<String>) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
     let sandbox = Sandbox::new();
     configure(
         &sandbox,
-        &main.base(),
+        &server.base(),
         Some(("openrouter", "vision-reader-model")),
     );
+    let mut prompt = String::from("Что на скринах?");
+    let mut urls = Vec::new();
+    for i in 1..=count {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(&[i as u8], 1, 1, ExtendedColorType::L8)
+            .unwrap();
+        let name = format!("image{i}.png");
+        std::fs::write(sandbox.project.join(&name), &bytes).unwrap();
+        prompt.push_str(&format!(" {name}"));
+        urls.push(format!("data:image/png;base64,{}", STANDARD.encode(bytes)));
+    }
+    (sandbox.exec(server, &prompt), urls)
+}
 
-    // Создаём два разных PNG файла
-    let png1_path = sandbox.project.join("image1.png");
-    let png2_path = sandbox.project.join("image2.png");
-    std::fs::write(&png1_path, PNG_1X1).unwrap();
-    std::fs::write(&png2_path, PNG_1X1).unwrap();
-
-    let output = sandbox.exec(
-        &main,
-        &format!("Что на скринах? {} {}", png1_path.display(), png2_path.display()),
-    );
-
-    let text = stdout_text(&output);
-    assert!(output.status.success(), "{text}");
-
-    // Проверяем, что было два отдельных запроса
-    let requests = request_log.lock().unwrap();
-    assert_eq!(requests.len(), 2, "должно быть два отдельных запроса к vision-модели");
-
-    // Проверяем, что в ответе есть описания обоих изображений
-    let vision = events(&output)
-        .into_iter()
-        .find(|event| event["type"] == "vision")
-        .expect("нет события vision");
-    
-    // Проверяем, что images.count = 2
-    assert_eq!(vision["images"], 2, "в событии vision должно быть 2 изображения");
-
-    // Проверяем, что основной ответ содержит упоминание обоих описаний
-    let answer_events: Vec<_> = events(&output)
-        .into_iter()
-        .filter(|event| event["type"] == "text")
-        .collect();
-    
-    let answer_text = answer_events
+fn last_user_content(body: &Value) -> &Value {
+    &body["messages"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|e| e["text"].as_str().unwrap())
-        .collect::<Vec<_>>()
-        .join(" ");
-    
+        .rev()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+}
+
+#[test]
+fn reader_processes_multiple_images_one_by_one() {
+    let server = reader_server(|i| text_reply(&format!("Текст {} {API_KEY}", i + 1)));
+    let (output, urls) = run_batch(&server, 2);
+    assert!(output.status.success(), "{}", stdout_text(&output));
+    let calls = server.generations();
+    assert_eq!(calls.len(), 3);
+    for (call, expected) in calls[..2].iter().zip(urls) {
+        let body = call.json();
+        assert_eq!(body["model"], "vision-reader-model");
+        let parts = last_user_content(&body).as_array().unwrap();
+        assert!(
+            parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Что на скринах?")
+        );
+        let images: Vec<_> = parts.iter().filter(|p| p["type"] == "image_url").collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0]["image_url"]["url"], expected);
+    }
+    let body = calls[2].json();
+    assert_eq!(body["model"], "fixture-model");
+    let text = last_user_content(&body).as_str().unwrap();
+    assert!(!text.contains(API_KEY));
+    let sections: Vec<_> = text.split("### Изображение ").collect();
+    assert_eq!(sections.len(), 3, "{text}");
+    assert!(sections[0].contains("Что на скринах?"));
+    for (index, section) in sections[1..].iter().enumerate() {
+        let n = index + 1;
+        assert!(
+            section.starts_with(&format!("{n}: image{n}.png (")),
+            "{text}"
+        );
+        assert!(section.contains(&format!("Текст {n}")), "{text}");
+    }
     assert!(
-        answer_text.contains("Первое изображение") && answer_text.contains("Второе изображение"),
-        "ответ должен содержать описания обоих изображений: {answer_text}"
+        events(&output)
+            .iter()
+            .any(|e| e["type"] == "vision" && e["images"] == 2)
+    );
+}
+
+fn assert_reader_failure(server: &Server, count: usize, failed: usize, reason: &str) {
+    let (output, _) = run_batch(server, count);
+    let text = stdout_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains(reason) && text.contains(&format!("{failed}/{count}")),
+        "{text}"
+    );
+    assert!(!events(&output).iter().any(|e| e["type"] == "vision"));
+    let calls = server.generations();
+    assert_eq!(calls.len(), failed);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.json()["model"] == "vision-reader-model")
+    );
+}
+
+#[test]
+fn empty_transcription_stops_before_main_model() {
+    assert_reader_failure(&reader_server(|_| text_reply("")), 1, 1, "пустой ответ");
+    let server = reader_server(|i| text_reply(if i == 0 { "Начало" } else { " \n " }));
+    assert_reader_failure(&server, 3, 2, "пустой ответ");
+}
+
+#[test]
+fn truncated_transcription_identifies_failed_image() {
+    let server = reader_server(|i| {
+        if i == 0 {
+            return text_reply("Начало");
+        }
+        Response::sse(&[
+            json!({"choices":[{"index":0,"delta":{"content":"Часть"},"finish_reason":"length"}]}),
+        ])
+    });
+    assert_reader_failure(&server, 3, 2, "лимитом токенов");
+}
+
+#[test]
+fn cumulative_overflow_stops_before_next_image() {
+    let server =
+        reader_server(|_| text_reply(&"я".repeat(rcode::state::AUTO_COMPACT_THRESHOLD / 2)));
+    assert_reader_failure(&server, 3, 2, "контекст");
+}
+
+#[test]
+fn local_text_model_budgets_transcriptions_instead_of_image_tokens() {
+    use rcode::local::{LocalRuntime, profile_settings};
+    let server = reader_server(|i| text_reply(&format!("Строка {}", i + 1)));
+    let sandbox = Sandbox::new();
+    let mut main = profile_settings(
+        "main",
+        &server.base(),
+        LocalRuntime::OpenAi,
+        "fixture-model",
+    );
+    main.local.as_mut().unwrap().context_tokens = 24576;
+    let mut reader = profile_settings(
+        "reader",
+        &server.base(),
+        LocalRuntime::OpenAi,
+        "vision-reader-model",
+    );
+    reader.local.as_mut().unwrap().vision = true;
+    let mut config = Settings::default();
+    config.remember_provider(&reader);
+    config.remember_provider(&main);
+    config.vision.provider = Some("local".into());
+    config.vision.model = Some("reader".into());
+    write_private_json(&sandbox.state.join("config.json"), &config).unwrap();
+    let mut prompt = String::from("Проверь");
+    for i in 1..=10 {
+        let name = format!("screen{i}.png");
+        std::fs::write(sandbox.project.join(&name), PNG_1X1).unwrap();
+        prompt.push_str(&format!(" {name}"));
+    }
+    let output = sandbox.exec_with(&["--provider", "local"], &prompt);
+    assert!(
+        output.status.success(),
+        "{} {}",
+        stdout_text(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = server.generations();
+    assert_eq!(calls.len(), 11);
+    let body = calls[10].json();
+    assert_eq!(body["model"], "fixture-model");
+    assert!(
+        last_user_content(&body)
+            .as_str()
+            .unwrap()
+            .ends_with("Строка 10")
     );
 }

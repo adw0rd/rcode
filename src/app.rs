@@ -7812,7 +7812,16 @@ async fn turn_inner(
         &initial_memory,
         &precheck_secrets,
     );
-    let incoming = budget.measure(&message);
+    let needs_reader = !message.images.is_empty() && !client.declares_images().await;
+    // Основная текстовая модель получит только подпись и расшифровки.
+    // Сами расшифровки учитываем по мере получения в vision::transcribe.
+    let incoming = if needs_reader {
+        budget.measure(&Message::user(
+            message.content.as_deref().unwrap_or_default(),
+        ))
+    } else {
+        budget.measure(&message)
+    };
     {
         let mut precheck = session.clone();
         if let Err(error) =
@@ -7836,23 +7845,15 @@ async fn turn_inner(
     for image in &message.images {
         events.emit("image", json!({"name": image.name, "bytes": image.bytes}));
     }
-    if !message.images.is_empty() && !client.declares_images().await {
+    if needs_reader {
         match crate::vision::resolve(store)? {
             Some(reader) => {
-                let description = crate::vision::transcribe(
-                    store,
-                    &reader,
-                    &message.images,
-                    message.content.as_deref(),
-                    events,
-                    &cancel,
-                )
-                .await
-                .map_err(|error| anyhow::Error::msg(format!("{error:#}")))?;
-                let provider = reader.kind.as_str().to_owned();
-                let model = reader.model.clone();
                 let images = message.images.len();
-                crate::vision::apply_transcription(&mut message, &reader, &description, events);
+                crate::vision::transcribe(store, &reader, &mut message, &budget, events, &cancel)
+                    .await
+                    .map_err(|error| anyhow::Error::msg(format!("{error:#}")))?;
+                let provider = reader.kind.as_str().to_owned();
+                let model = reader.model;
                 events.emit(
                     "vision",
                     json!({"version": 1, "provider": provider, "model": model, "images": images}),

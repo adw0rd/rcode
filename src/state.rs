@@ -1836,15 +1836,7 @@ impl Session {
             message_chars(&copy)
         };
         let threshold = budget.threshold();
-        // Local profiles already exclude the answer and provider reserve from
-        // their input allowance. Their early compaction trigger is not a hard
-        // limit for indivisible user requests. Keep additional tool headroom;
-        // cloud providers retain their historical character-based cutoff.
-        let limit = if budget.is_tokens() {
-            budget.history_limit().saturating_sub(budget.reserve())
-        } else {
-            threshold
-        };
+        let limit = budget.compaction_limit();
         let target = if extra_headroom > 0 {
             target.min(limit.saturating_sub(reserve_needed))
         } else {
