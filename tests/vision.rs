@@ -254,3 +254,112 @@ fn unconfigured_vision_reports_the_vision_command() {
         "ошибка должна подсказывать /vision: {text}"
     );
 }
+
+#[test]
+fn reader_processes_multiple_images_one_by_one() {
+    use std::sync::{Arc, Mutex};
+
+    let request_log = Arc::new(Mutex::new(Vec::new()));
+    let request_log_clone = Arc::clone(&request_log);
+
+    let main = Server::start(move |request, _index| {
+        if !request.is_generation() {
+            if request.path.ends_with("/models") {
+                return models_catalog();
+            }
+            return no_reply();
+        }
+        let body = request.json();
+        let messages = body["messages"].as_array().unwrap();
+        
+        // Ищем последнее пользовательское сообщение
+        let user = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .cloned()
+            .unwrap_or(Value::Null);
+            
+        let has_images = user["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"));
+
+        if has_images {
+            assert_eq!(body["model"], "vision-reader-model", "запрос читателя");
+            let parts = user["content"].as_array().unwrap();
+            let images: Vec<_> = parts
+                .iter()
+                .filter(|part| part["type"] == "image_url")
+                .collect();
+            
+            // Проверяем, что в одном запросе только одно изображение
+            assert_eq!(images.len(), 1, "в одном запросе должно быть ровно одно изображение");
+            
+            // Логируем запрос
+            let url = images[0]["image_url"]["url"].as_str().unwrap();
+            request_log_clone.lock().unwrap().push(url.to_string());
+            
+            // Возвращаем описание для этого изображения
+            if request_log_clone.lock().unwrap().len() == 1 {
+                text_reply("Первое изображение: тестовое описание 1")
+            } else {
+                text_reply("Второе изображение: тестовое описание 2")
+            }
+        } else {
+            assert_eq!(body["model"], "fixture-model");
+            // Основной ответ должен содержать описания изображений
+            text_reply("Ответ готов с описанием: Первое изображение: тестовое описание 1, Второе изображение: тестовое описание 2")
+        }
+    });
+
+    let sandbox = Sandbox::new();
+    configure(
+        &sandbox,
+        &main.base(),
+        Some(("openrouter", "vision-reader-model")),
+    );
+
+    // Создаём два разных PNG файла
+    let png1_path = sandbox.project.join("image1.png");
+    let png2_path = sandbox.project.join("image2.png");
+    std::fs::write(&png1_path, PNG_1X1).unwrap();
+    std::fs::write(&png2_path, PNG_1X1).unwrap();
+
+    let output = sandbox.exec(
+        &main,
+        &format!("Что на скринах? {} {}", png1_path.display(), png2_path.display()),
+    );
+
+    let text = stdout_text(&output);
+    assert!(output.status.success(), "{text}");
+
+    // Проверяем, что было два отдельных запроса
+    let requests = request_log.lock().unwrap();
+    assert_eq!(requests.len(), 2, "должно быть два отдельных запроса к vision-модели");
+
+    // Проверяем, что в ответе есть описания обоих изображений
+    let vision = events(&output)
+        .into_iter()
+        .find(|event| event["type"] == "vision")
+        .expect("нет события vision");
+    
+    // Проверяем, что images.count = 2
+    assert_eq!(vision["images"], 2, "в событии vision должно быть 2 изображения");
+
+    // Проверяем, что основной ответ содержит упоминание обоих описаний
+    let answer_events: Vec<_> = events(&output)
+        .into_iter()
+        .filter(|event| event["type"] == "text")
+        .collect();
+    
+    let answer_text = answer_events
+        .iter()
+        .map(|e| e["text"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    
+    assert!(
+        answer_text.contains("Первое изображение") && answer_text.contains("Второе изображение"),
+        "ответ должен содержать описания обоих изображений: {answer_text}"
+    );
+}

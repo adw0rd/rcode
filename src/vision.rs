@@ -158,31 +158,57 @@ pub(crate) async fn transcribe(
         _ => String::new(),
     };
     let prompt = prompt(&clean_user_text);
-    let mut message = Message::user(&prompt);
-    message.images = images.to_vec();
-    let messages = [message];
     let no_tools: [crate::protocol::ToolDefinition; 0] = [];
-    let mut sink = |_: &str| {};
-    let completion = tokio::select! {
-        completion = client.complete(&messages, &no_tools, &mut sink) => completion,
-        _ = cancel.cancelled() => bail!("Чтение изображения отменено"),
-    }?;
-    for secret in client.redaction_secrets() {
-        events.remember(secret);
+    let mut descriptions = Vec::with_capacity(images.len());
+    for (index, image) in images.iter().enumerate() {
+        let mut single = Message::user(&prompt);
+        single.images = vec![image.clone()];
+        let messages = [single];
+        let mut sink = |_: &str| {};
+        let completion = tokio::select! {
+            completion = client.complete(&messages, &no_tools, &mut sink) => completion,
+            _ = cancel.cancelled() => bail!("Чтение изображения отменено"),
+        }?;
+        for secret in client.redaction_secrets() {
+            events.remember(secret);
+        }
+        let raw_text = completion.content.trim();
+        if raw_text.is_empty() {
+            descriptions.push(format!(
+                "Изображение «{}»: модель ничего не вернула.",
+                crate::ui::safe(&events.redact(&image.name))
+            ));
+            continue;
+        }
+        let clean_text = events.redact_checked(raw_text).with_context(|| {
+            "Не удалось применить маскирование секретов к описанию изображения"
+        })?;
+        let trimmed = clean_text.trim().to_owned();
+        if trimmed.is_empty() {
+            descriptions.push(format!(
+                "Изображение «{}»: модель ничего не вернула.",
+                crate::ui::safe(&events.redact(&image.name))
+            ));
+            continue;
+        }
+        let header = if images.len() > 1 {
+            format!(
+                "### Изображение {}: {} ({:.1} KiB)\n\n",
+                index + 1,
+                crate::ui::safe(&events.redact(&image.name)),
+                image.bytes as f64 / 1024.0
+            )
+        } else {
+            String::new()
+        };
+        descriptions.push(format!("{header}{trimmed}"));
     }
     let _ = events.refresh_keys(store);
-    let raw_text = completion.content.trim();
-    if raw_text.is_empty() {
+    let description = descriptions.join("\n\n");
+    if description.trim().is_empty() {
         bail!("Модель чтения изображений вернула пустой ответ");
     }
-    let clean_text = events
-        .redact_checked(raw_text)
-        .context("Не удалось применить маскирование секретов к описанию изображения")?;
-    let trimmed = clean_text.trim().to_owned();
-    if trimmed.is_empty() {
-        bail!("Модель чтения изображений вернула пустой ответ");
-    }
-    Ok(trimmed)
+    Ok(description)
 }
 
 /// Rewrites the outgoing user message: images are replaced by the reader's
