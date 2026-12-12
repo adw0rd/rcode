@@ -103,7 +103,8 @@ pub fn context_probe_path(runtime: LocalRuntime) -> Option<&'static str> {
     match runtime {
         LocalRuntime::LlamaCpp => Some("/props"),
         LocalRuntime::Ollama => Some("/api/ps"),
-        LocalRuntime::Mlx | LocalRuntime::LmStudio | LocalRuntime::OpenAi => None,
+        LocalRuntime::Mlx => Some("/health"),
+        LocalRuntime::LmStudio | LocalRuntime::OpenAi => None,
     }
 }
 
@@ -128,7 +129,21 @@ pub fn parse_context(runtime: LocalRuntime, value: &Value, model: &str) -> Optio
             })?
             .get("context_length")
             .and_then(Value::as_u64),
-        LocalRuntime::Mlx | LocalRuntime::LmStudio | LocalRuntime::OpenAi => None,
+        LocalRuntime::Mlx => {
+            if value.get("loaded_model")?.as_str()? != model {
+                return None;
+            }
+            [
+                "effective_context_limit",
+                "loaded_context_size",
+                "configured_context_limit",
+            ]
+            .iter()
+            .filter_map(|field| value.get(field)?.as_u64())
+            .filter(|n| *n > 0)
+            .min()
+        }
+        LocalRuntime::LmStudio | LocalRuntime::OpenAi => None,
     }?;
     u32::try_from(tokens).ok().filter(|tokens| *tokens > 0)
 }
@@ -362,12 +377,19 @@ mod tests {
     }
 
     #[test]
+    fn mlx_context_is_for_the_loaded_model_only() {
+        let health = json!({"loaded_model":"qwen","loaded_context_size":262144,
+            "configured_context_limit":131072, "effective_context_limit":131072});
+        assert_eq!(
+            parse_context(LocalRuntime::Mlx, &health, "qwen"),
+            Some(131072)
+        );
+        assert_eq!(parse_context(LocalRuntime::Mlx, &health, "other"), None);
+    }
+
+    #[test]
     fn context_probe_unknown_returns_none() {
-        for runtime in [
-            LocalRuntime::Mlx,
-            LocalRuntime::LmStudio,
-            LocalRuntime::OpenAi,
-        ] {
+        for runtime in [LocalRuntime::LmStudio, LocalRuntime::OpenAi] {
             assert!(context_probe_path(runtime).is_none());
             assert_eq!(parse_context(runtime, &json!({"n_ctx":4096}), "m"), None);
         }

@@ -14,6 +14,8 @@ pub(crate) struct Selection {
     pub start: Point,
     pub end: Point,
     pub dragging: bool,
+    // В редакторе различаем перенос по ширине и введённый перевод строки.
+    wrapped: Option<Vec<bool>>,
 }
 impl Selection {
     pub fn new(rows: Vec<String>, start: Point) -> Self {
@@ -22,6 +24,13 @@ impl Selection {
             start,
             end: start,
             dragging: true,
+            wrapped: None,
+        }
+    }
+    pub fn prompt(rows: Vec<String>, wrapped: Vec<bool>, start: Point) -> Self {
+        Self {
+            wrapped: Some(wrapped),
+            ..Self::new(rows, start)
         }
     }
     pub fn range(&self, row: usize) -> Option<Range<usize>> {
@@ -55,7 +64,7 @@ impl Selection {
         if start == end {
             return String::new();
         }
-        let mut lines = Vec::new();
+        let mut text = String::new();
         for row in start.row..=end.row.min(self.rows.len().saturating_sub(1)) {
             let mut value = String::new();
             if let Some(range) = self.range(row) {
@@ -68,9 +77,16 @@ impl Selection {
                     column += size;
                 }
             }
-            lines.push(value.trim_end().to_owned());
+            if row != start.row && !self.wrapped.as_ref().is_some_and(|w| w[row]) {
+                text.push('\n');
+            }
+            if self.wrapped.is_some() {
+                text.push_str(&value);
+            } else {
+                text.push_str(value.trim_end());
+            }
         }
-        lines.join("\n")
+        text
     }
 }
 

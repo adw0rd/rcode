@@ -599,7 +599,7 @@ pub enum LocalCommand {
             help = "Тип сервера; по умолчанию угадывается по порту"
         )]
         runtime: Option<LocalRuntime>,
-        #[arg(long, value_parser = clap::value_parser!(u32).range(2048..=1_048_576), help = "Контекст сервера в токенах (по умолчанию 32768)")]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2048..=1_048_576), help = "Контекст в токенах (автоопределение, если неизвестен — 32768)")]
         context_tokens: Option<u32>,
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8192), help = "Предел ответа (по умолчанию 4096, не больше четверти контекста)")]
         max_output_tokens: Option<u32>,

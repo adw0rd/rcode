@@ -359,7 +359,7 @@ pub enum Input {
 
 #[derive(Default)]
 pub struct Editor {
-    history: Vec<String>,
+    history: Arc<Vec<String>>,
     custom: Vec<MenuCommand>,
     stashed: Option<Buffer>,
 }
@@ -377,7 +377,7 @@ impl Editor {
         // Readline owns Unix signal handlers while alive. Drop it before any
         // API wait so Ctrl+C reaches Tokio; the shared input history lives here.
         let mut editor = crate::ui::editor_with_menu(&self.custom)?;
-        for entry in &self.history {
+        for entry in self.history.iter() {
             let _ = editor.add_history_entry(entry.as_str());
         }
         match editor.readline(prompt) {
@@ -399,16 +399,15 @@ impl Editor {
         let mut frame = InlineFrame::new(crate::screen::Mode::Editor);
         let mut menu = builtin_menu();
         menu.extend(self.custom.iter().cloned());
-        let mut state = ReadState::new(menu);
-        state.stashed = self.stashed.take();
-        if let Some(screen) = &frame.screen
-            && let Some(text) = screen.take_recalled_draft()
-        {
-            state.buffer = Buffer {
-                cursor: text.len(),
-                text,
-            };
-        }
+        let mut state = if let Some(screen) = &frame.screen {
+            let mut state = screen.take_composer();
+            state.menu = menu;
+            state
+        } else {
+            let mut state = ReadState::new(menu);
+            state.stashed = self.stashed.take();
+            state
+        };
         loop {
             let (width, height) = terminal::size()?;
             let view = if frame.fullscreen() {
@@ -455,14 +454,15 @@ impl Editor {
                 }
                 Event::Key(key) => {
                     if let Some(input) = state.key(key, &self.history) {
-                        self.stashed = state.stashed;
+                        if let Some(screen) = &frame.screen {
+                            screen.set_stash(state.stashed);
+                        } else {
+                            self.stashed = state.stashed;
+                        }
                         return Ok(input);
                     }
                 }
-                Event::Paste(text) => {
-                    state.buffer.insert(&text);
-                    state.edited();
-                }
+                Event::Paste(text) => state.paste(&text),
                 Event::Resize(_, _) => frame.resized()?,
                 _ => {}
             }
@@ -473,12 +473,17 @@ impl Editor {
         if text.trim().is_empty() || self.history.last().is_some_and(|last| last == text) {
             return;
         }
-        if self.history.len() == MAX_HISTORY {
-            self.history.remove(0);
+        let history = Arc::make_mut(&mut self.history);
+        if history.len() == MAX_HISTORY {
+            history.remove(0);
         }
         let mut buffer = Buffer::default();
         buffer.insert(text);
-        self.history.push(buffer.text);
+        history.push(buffer.text);
+    }
+
+    pub(crate) fn history_snapshot(&self) -> Arc<Vec<String>> {
+        Arc::clone(&self.history)
     }
 }
 
@@ -561,6 +566,63 @@ pub fn supported() -> bool {
         && io::stdout().is_terminal()
         && io::stderr().is_terminal()
         && std::env::var("TERM").ok().is_none_or(|term| term != "dumb")
+}
+
+/// One-line field for a picker. Keep its input separate from the prompt draft.
+pub(crate) fn field(label: &str, default: &str, rich: bool) -> Result<Option<String>> {
+    if !rich {
+        return crate::ui::line(label, default).map(Some);
+    }
+    let _guard = TerminalGuard::enter()?;
+    let mut frame = InlineFrame::new(crate::screen::Mode::Picker);
+    let mut state = ReadState::busy();
+    let hint = if default.is_empty() {
+        String::new()
+    } else {
+        format!(" [{default}]")
+    };
+    loop {
+        let (width, _) = terminal::size()?;
+        let cells = usize::from(width.saturating_sub(1));
+        let mut view = View::new();
+        view.push(
+            border(&format!(" {label}{hint} · Enter · Esc "), cells, true),
+            RowStyle::Border,
+            cells,
+        );
+        let (value, col) = crate::screen::horizontal_input_window(
+            state.buffer.text(),
+            state.buffer.cursor(),
+            cells.saturating_sub(3),
+        );
+        view.cursor_row = view.rows.len();
+        view.cursor_col = 2 + col;
+        view.push(format!("› {value}"), RowStyle::Normal, cells);
+        frame.draw(&view, width)?;
+        match frame.event()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Enter => {
+                    let value = state.buffer.text().trim();
+                    return Ok(Some(
+                        if value.is_empty() { default } else { value }.to_owned(),
+                    ));
+                }
+                KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(None);
+                }
+                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => (),
+                _ => {
+                    state.key(key, &[]);
+                }
+            },
+            Event::Paste(value) if !value.trim().chars().any(char::is_control) => {
+                state.paste(value.trim())
+            }
+            Event::Resize(..) => frame.resized()?,
+            _ => {}
+        }
+    }
 }
 
 pub fn select(title: &str, choices: &[Choice], current: usize) -> Result<Option<usize>> {
@@ -994,11 +1056,11 @@ impl Buffer {
     }
 }
 
-struct ReadState {
-    buffer: Buffer,
-    stashed: Option<Buffer>,
+pub(crate) struct ReadState {
+    pub(crate) buffer: Buffer,
+    pub(crate) stashed: Option<Buffer>,
     history_index: Option<usize>,
-    draft: String,
+    draft: Buffer,
     command_index: usize,
     menu_dismissed: bool,
     menu: Vec<MenuCommand>,
@@ -1006,26 +1068,35 @@ struct ReadState {
 
 impl Default for ReadState {
     fn default() -> Self {
-        Self {
-            buffer: Buffer::default(),
-            stashed: None,
-            history_index: None,
-            draft: String::new(),
-            command_index: 0,
-            menu_dismissed: false,
-            menu: builtin_menu(),
-        }
+        Self::new(builtin_menu())
     }
 }
 
 impl ReadState {
     fn new(menu: Vec<MenuCommand>) -> Self {
         Self {
+            buffer: Buffer::default(),
+            stashed: None,
+            history_index: None,
+            draft: Buffer::default(),
+            command_index: 0,
+            menu_dismissed: false,
             menu,
-            ..Self::default()
         }
     }
-    fn key(&mut self, key: KeyEvent, history: &[String]) -> Option<Input> {
+
+    // В ходе Enter отправляет ровно введённый текст, без подстановки команды.
+    pub(crate) fn busy() -> Self {
+        Self::new(Vec::new())
+    }
+
+    pub(crate) fn recall(&mut self, text: &str) {
+        self.buffer.clear();
+        self.buffer.insert(text);
+        self.reset_history_navigation();
+    }
+
+    pub(crate) fn key(&mut self, key: KeyEvent, history: &[String]) -> Option<Input> {
         if key.kind == KeyEventKind::Release {
             return None;
         }
@@ -1102,7 +1173,11 @@ impl ReadState {
                     } else {
                         (self.command_index + commands.len() - 1) % commands.len()
                     };
-                } else if self.buffer.text.contains('\n') {
+                } else if self.buffer.text.contains('\n')
+                    && self
+                        .history_index
+                        .is_none_or(|i| history.get(i) != Some(&self.buffer.text))
+                {
                     self.buffer.vertical(down);
                 } else {
                     self.history(history, !down);
@@ -1140,6 +1215,12 @@ impl ReadState {
         None
     }
 
+    pub(crate) fn paste(&mut self, text: &str) {
+        self.buffer
+            .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        self.edited();
+    }
+
     fn edited(&mut self) {
         self.command_index = 0;
         self.menu_dismissed = false;
@@ -1151,7 +1232,7 @@ impl ReadState {
         self.edited();
     }
     fn commands(&self) -> Vec<usize> {
-        if self.menu_dismissed {
+        if self.menu_dismissed || self.menu.is_empty() {
             return vec![];
         }
         menu_matches(&self.buffer.text, self.buffer.cursor, &self.menu)
@@ -1190,20 +1271,21 @@ impl ReadState {
         }
         let next = match (self.history_index, older) {
             (None, true) => {
-                self.draft = self.buffer.text.clone();
+                self.draft = std::mem::take(&mut self.buffer);
                 Some(history.len() - 1)
             }
             (Some(index), true) => Some(index.saturating_sub(1)),
             (Some(index), false) if index + 1 < history.len() => Some(index + 1),
             _ => None,
         };
-        let text = match next {
-            Some(index) => &history[index],
-            None if self.history_index.is_some() => &self.draft,
+        match next {
+            Some(index) => {
+                self.buffer.clear();
+                self.buffer.insert(&history[index]);
+            }
+            None if self.history_index.is_some() => self.buffer = std::mem::take(&mut self.draft),
             None => return,
-        };
-        self.buffer = Buffer::default();
-        self.buffer.insert(text);
+        }
         self.history_index = next;
         self.command_index = 0;
         self.menu_dismissed = true;
@@ -1299,7 +1381,16 @@ impl<'a> Picker<'a> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PromptRows {
+    pub(crate) top: usize,
+    pub(crate) left: usize,
+    pub(crate) lines: Vec<String>,
+    pub(crate) wrapped: Vec<bool>,
+}
+
 struct View {
+    prompt: Option<PromptRows>,
     rows: Vec<String>,
     styles: Vec<RowStyle>,
     cursor_row: usize,
@@ -1320,8 +1411,33 @@ enum RowStyle {
 }
 
 impl View {
+    fn panel(&self, mode: crate::screen::Mode) -> crate::screen::Panel {
+        use crate::screen::{Paint, Panel};
+        Panel {
+            rows: self.rows.clone(),
+            styles: self
+                .styles
+                .iter()
+                .map(|style| match style {
+                    RowStyle::Normal => Paint::Normal,
+                    RowStyle::Border => Paint::Border,
+                    RowStyle::Error => Paint::Error,
+                    RowStyle::Success => Paint::Success,
+                    RowStyle::ShellInput(marker) => Paint::ShellInput(*marker),
+                    RowStyle::Subtle | RowStyle::Disabled => Paint::Muted,
+                    RowStyle::Selected => Paint::Selected,
+                })
+                .collect(),
+            cursor: self
+                .cursor_visible
+                .then_some((self.cursor_row, self.cursor_col)),
+            mode,
+        }
+    }
+
     fn new() -> Self {
         Self {
+            prompt: None,
             rows: vec![],
             styles: vec![],
             cursor_row: 0,
@@ -1348,6 +1464,27 @@ fn viewport_editor_view(state: &ReadState, footer: &Footer, width: u16, height: 
         crate::screen::panel_height(height),
         false,
     )
+}
+
+pub(crate) fn busy_editor(
+    state: &ReadState,
+    footer: &Footer,
+    width: u16,
+    height: u16,
+    status: &str,
+) -> (crate::screen::Panel, Option<PromptRows>) {
+    let mut view = viewport_editor_view(state, footer, width, height);
+    let cells = usize::from(width.saturating_sub(1));
+    if view.rows.len() >= 3 && view.prompt.as_ref().is_some_and(|p| p.top == 1) {
+        view.rows[0] = border(&format!(" rcode · {status} "), cells, true);
+        let last = view.rows.len() - 1;
+        view.rows[last] = border(
+            " Esc/Ctrl+C — прервать · Enter в очередь · ↑↓ история ",
+            cells,
+            false,
+        );
+    }
+    (view.panel(crate::screen::Mode::Busy), view.prompt)
 }
 
 fn editor_layout(
@@ -1430,6 +1567,12 @@ fn editor_layout(
         );
     }
     let input_start = view.rows.len();
+    view.prompt = Some(PromptRows {
+        top: input_start,
+        left: UnicodeWidthStr::width(prefix),
+        lines: input.rows[start..end].to_vec(),
+        wrapped: input.wrapped[start..end].to_vec(),
+    });
     for (index, row) in input.rows.iter().enumerate().take(end).skip(start) {
         let padding = if framed {
             " ".repeat(inner_width.saturating_sub(UnicodeWidthStr::width(row.as_str())))
@@ -1685,6 +1828,7 @@ fn picker_view(title: &str, picker: &Picker<'_>, width: u16, height: u16) -> Vie
 }
 
 struct WrappedInput {
+    wrapped: Vec<bool>,
     rows: Vec<String>,
     cursor_row: usize,
     cursor_col: usize,
@@ -1692,6 +1836,7 @@ struct WrappedInput {
 
 fn wrapped_input(buffer: &Buffer, width: usize) -> WrappedInput {
     let mut result = WrappedInput {
+        wrapped: vec![false],
         rows: vec![String::new()],
         cursor_row: 0,
         cursor_col: 0,
@@ -1716,6 +1861,7 @@ fn wrapped_input(buffer: &Buffer, width: usize) -> WrappedInput {
             cells = UnicodeWidthStr::width(display.as_str());
         }
         if !newline && column + cells > width {
+            result.wrapped.push(true);
             result.rows.push(String::new());
             column = 0;
         }
@@ -1724,6 +1870,7 @@ fn wrapped_input(buffer: &Buffer, width: usize) -> WrappedInput {
             result.cursor_col = column;
         }
         if newline {
+            result.wrapped.push(false);
             result.rows.push(String::new());
             column = 0;
         } else {
@@ -1857,27 +2004,7 @@ impl InlineFrame {
 
     fn draw(&mut self, view: &View, width: u16) -> io::Result<()> {
         if let Some(screen) = &self.screen {
-            use crate::screen::{Paint, Panel};
-            screen.set_panel(Panel {
-                rows: view.rows.clone(),
-                styles: view
-                    .styles
-                    .iter()
-                    .map(|style| match style {
-                        RowStyle::Normal => Paint::Normal,
-                        RowStyle::Border => Paint::Border,
-                        RowStyle::Error => Paint::Error,
-                        RowStyle::Success => Paint::Success,
-                        RowStyle::ShellInput(marker) => Paint::ShellInput(*marker),
-                        RowStyle::Subtle | RowStyle::Disabled => Paint::Muted,
-                        RowStyle::Selected => Paint::Selected,
-                    })
-                    .collect(),
-                cursor: view
-                    .cursor_visible
-                    .then_some((view.cursor_row, view.cursor_col)),
-                mode: self.mode,
-            });
+            screen.set_panel_with_prompt(view.panel(self.mode), view.prompt.clone());
             return Ok(());
         }
         if self.width.is_some_and(|old| old != width) {
@@ -2340,9 +2467,10 @@ mod tests {
         editor.add_history("первый");
         editor.add_history("второй");
         editor.add_history("   ");
-        assert_eq!(editor.history, ["первый", "второй"]);
+        assert_eq!(editor.history.as_slice(), ["первый", "второй"]);
         let mut state = ReadState::default();
         state.buffer.insert("черновик");
+        state.buffer.left();
         state.history(&editor.history, true);
         assert_eq!(state.buffer.text, "второй");
         state.history(&editor.history, true);
@@ -2350,6 +2478,7 @@ mod tests {
         state.history(&editor.history, false);
         state.history(&editor.history, false);
         assert_eq!(state.buffer.text, "черновик");
+        assert_eq!(state.buffer.cursor(), "чернови".len());
     }
 
     #[test]

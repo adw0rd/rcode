@@ -96,6 +96,7 @@ pub async fn run(
                 &precheck,
                 &extra_secrets,
             )?;
+            let infer_runtime = runtime.is_none();
             let runtime = match runtime {
                 Some(runtime) => *runtime,
                 None => guess_runtime(&url, &base_url).await,
@@ -133,11 +134,42 @@ pub async fn run(
             }
             crate::local::validate(&profile)?;
             let auto_selected_model = profile.model.is_empty();
+            let mut catalog = Vec::new();
             if auto_selected_model {
-                profile.model = first_model(store, &profile, key.clone()).await?;
+                let first = first_model(store, &profile, key.clone()).await?;
+                profile.model = first.id.clone();
+                catalog.push(first);
             }
             profile.validate()?;
             crate::model_route::ensure_route_free_of_secrets(store, &profile, &extra_secrets)?;
+            if context_tokens.is_none() {
+                if !auto_selected_model
+                    && (runtime == LocalRuntime::LmStudio
+                        || (infer_runtime && runtime == LocalRuntime::OpenAi))
+                    && let Ok(mut client) = ProviderClient::connect(profile.clone(), key.clone())
+                    && let Ok(Ok(models)) =
+                        tokio::time::timeout(local_runtime::PROBE_DEADLINE, client.models()).await
+                {
+                    catalog = models;
+                }
+                if infer_runtime
+                    && key.is_none()
+                    && runtime == LocalRuntime::OpenAi
+                    && let Some(hint) = catalog
+                        .iter()
+                        .find(|m| m.id == profile.model)
+                        .and_then(|m| m.local_runtime)
+                    && let Some(local) = profile.local.as_mut()
+                {
+                    local.runtime = hint;
+                }
+                crate::local_app::init_profile_context(&mut profile, key.as_deref(), &catalog)
+                    .await;
+                if let Some(tokens) = max_output_tokens {
+                    profile.max_output_tokens = *tokens;
+                    profile.validate()?;
+                }
+            }
             if auto_selected_model && !cli.json {
                 println!("Модель из /models сервера: {}", ui::safe(&profile.model));
             }
@@ -330,7 +362,7 @@ async fn first_model(
     store: &ConfigStore,
     profile: &ProviderSettings,
     key: Option<String>,
-) -> Result<String> {
+) -> Result<crate::protocol::ModelInfo> {
     let mut initial_extra = Vec::new();
     if let Some(ref k) = key {
         crate::redaction::push_secret_variants(&mut initial_extra, k);
@@ -350,11 +382,11 @@ async fn first_model(
             }
             let dict = crate::model_route::build_route_secret_dictionary(store, &extra)?;
             let clean = crate::local_ui::filter_local_models_preserving_order(models, dict.as_ref());
-            if let Some(first) = clean.first() {
-                Ok(first.id.clone())
-            } else {
-                bail!("Сервер не сообщил ни одной допустимой модели; укажите --model ID")
-            }
+            let vision = profile.local.as_ref().is_some_and(|p| p.vision);
+            clean.into_iter()
+                .filter(|m| !vision || m.supports_images != Some(false))
+                .min_by_key(|m| vision && !m.loaded)
+                .context("Сервер не сообщил ни одной допустимой модели; укажите --model ID")
         }
         Err(error)
             if key.is_none()

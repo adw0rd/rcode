@@ -488,7 +488,13 @@ impl ProviderClient {
     pub async fn refresh_local_context(&self) -> Option<String> {
         const MAX_PROBES: usize = 2;
         let local = self.local.as_ref()?;
-        crate::local_runtime::context_probe_path(self.settings.local.as_ref()?.runtime)?;
+        // /health is specific to mlx_vlm. Only probe it during setup or
+        // explicit diagnostics, never on a regular MLX generation path.
+        let runtime = self.settings.local.as_ref()?.runtime;
+        if runtime == crate::local::LocalRuntime::Mlx {
+            return None;
+        }
+        crate::local_runtime::context_probe_path(runtime)?;
         if lock(&local.runtime_context).is_some()
             || local.probes.fetch_add(1, Ordering::SeqCst) >= MAX_PROBES
         {
@@ -504,7 +510,7 @@ impl ProviderClient {
     }
 
     /// Reads the context loaded by a local server (llama.cpp `/props`, Ollama
-    /// `/api/ps`) with a short deadline. `None` when unknown; never retried
+    /// `/api/ps`, mlx_vlm `/health`) with a short deadline. `None` when unknown; never retried
     /// and never changes server settings.
     pub async fn probe_local_context(&self) -> Option<u32> {
         let local = self.local.as_ref()?;
@@ -806,6 +812,23 @@ impl ProviderClient {
                             .any(|modality| modality.as_str() == Some("image"))
                     });
                 Ok(ModelInfo {
+                    local_runtime: if local {
+                        match model.get("owned_by").and_then(Value::as_str) {
+                            Some("llamacpp" | "llama.cpp") => {
+                                Some(crate::local::LocalRuntime::LlamaCpp)
+                            }
+                            Some("mlx") => Some(crate::local::LocalRuntime::Mlx),
+                            _ if id.starts_with("mlx-community/")
+                                && model.get("loaded").is_some() =>
+                            {
+                                Some(crate::local::LocalRuntime::Mlx)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    },
+                    loaded: local && model.get("loaded").and_then(Value::as_bool) == Some(true),
                     id: id.into(),
                     name: model
                         .get("name")
@@ -813,14 +836,22 @@ impl ProviderClient {
                         .unwrap_or(id)
                         .into(),
                     supports_tools,
-                    context_length: model.get("context_length").and_then(Value::as_u64).or_else(
-                        || {
+                    context_length: model
+                        .get("context_length")
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            if local {
+                                model.get("max_model_len").and_then(Value::as_u64)
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
                             model
                                 .get("top_provider")
                                 .and_then(|provider| provider.get("context_length"))
                                 .and_then(Value::as_u64)
-                        },
-                    ),
+                        }),
                     supports_reasoning,
                     supported_efforts,
                     supports_images,

@@ -213,15 +213,19 @@ pub(crate) fn settings_text(settings: &Settings) -> String {
     }
 }
 
+mod local;
+
 /// `/vision`: выбор провайдера и модели для чтения изображений, по аналогии
 /// с `/model`. Сохраняет `Settings.vision`; «Выключить» сбрасывает настройку.
 pub(crate) async fn choose(
     rich: bool,
     store: &ConfigStore,
     settings: &mut Settings,
+    primary: &crate::config::ProviderSettings,
     events: &mut crate::app::Events,
 ) -> Result<()> {
-    let _ = events.refresh_keys(store);
+    *settings = store.load()?;
+    events.refresh_keys(store)?;
     notice!(
         "Чтение изображений: {}",
         crate::ui::safe(&events.redact(&settings_text(settings)))
@@ -277,62 +281,17 @@ pub(crate) async fn choose(
     let mut expected_cloud_disk: Option<crate::config::ProviderSettings> = None;
     let mut expected_local_disk: Option<crate::config::ProviderSettings> = None;
     let model = if kind == ProviderKind::Local {
-        *settings = store.load()?;
-        let _ = events.refresh_keys(store);
-        let secret_snap = events.secret_snapshot();
-        let mut entries: Vec<(crate::terminal::Choice, crate::config::ProviderSettings)> = settings
-            .local
-            .profiles
-            .keys()
-            .filter_map(|name| {
-                let profile = crate::model_route::configured_local_profile(settings, name)
-                    .ok()
-                    .flatten()?;
-                if profile.validate().is_err()
-                    || profile.ca_file.as_ref().is_some_and(|ca| !ca.is_absolute())
-                    || events.redact(name) != *name
-                    || events.redact(&profile.model) != profile.model
-                    || crate::model_route::ensure_route_free_of_secrets(
-                        store,
-                        &profile,
-                        &secret_snap,
-                    )
-                    .is_err()
-                {
-                    return None;
-                }
-                let has_vision = profile.local.as_ref().is_some_and(|local| local.vision);
-                let has_cred = !matches!(
-                    store.credential_for(&profile).ok(),
-                    None | Some(crate::config::CredentialState::Missing)
-                );
-                let choice = crate::terminal::Choice {
-                    label: name.clone(),
-                    detail: if !has_vision {
-                        "без --vision (недоступно)".into()
-                    } else if !has_cred {
-                        "нет ключа (недоступно)".into()
-                    } else {
-                        "изображения".into()
-                    },
-                    enabled: has_vision && has_cred,
-                };
-                Some((choice, profile))
-            })
-            .collect();
-        entries.sort_by(|a, b| a.0.label.cmp(&b.0.label));
-        if entries.is_empty() {
-            notice!("Локальных профилей нет: rcode local add ИМЯ --vision");
-            return Ok(());
+        match local::pick(rich, store, settings, primary, events).await? {
+            None => return Ok(()),
+            Some(local::Selection::Saved(name)) => {
+                return selected_notice(store, events, kind, name);
+            }
+            Some(local::Selection::Existing(profile)) => {
+                let name = local_app::profile_name(&profile).to_owned();
+                expected_local_disk = Some(*profile);
+                name
+            }
         }
-        let choices: Vec<crate::terminal::Choice> =
-            entries.iter().map(|(c, _)| c.clone()).collect();
-        let Some(index) = crate::interactive::choose("Модель чтения · профиль", &choices, 0, rich)?
-        else {
-            return Ok(());
-        };
-        expected_local_disk = Some(entries[index].1.clone());
-        entries[index].0.label.clone()
     } else {
         let (fresh_settings, cred_opt) = store.read_consistent_cloud(kind)?;
         *settings = fresh_settings;
@@ -442,7 +401,7 @@ pub(crate) async fn choose(
                 bail!("Профиль local «{safe_model_label}» больше не объявляет --vision");
             }
             if let Some(ref expected) = expected_local_disk
-                && !crate::model_route::RouteIdentity::same_connection(expected, &prof)
+                && expected != &prof
             {
                 bail!(
                     "Параметры подключения локального профиля «{safe_model_label}» изменились в другом процессе; повторите /vision"
@@ -486,6 +445,15 @@ pub(crate) async fn choose(
         Ok(())
     })?;
     *settings = updated;
+    selected_notice(store, events, kind, model)
+}
+
+fn selected_notice(
+    store: &ConfigStore,
+    events: &mut crate::app::Events,
+    kind: ProviderKind,
+    model: String,
+) -> Result<()> {
     let _ = events.refresh_keys(store);
     events.emit(
         "vision",

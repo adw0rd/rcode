@@ -174,6 +174,56 @@ pub(crate) fn check_current_with_baseline(
     Ok(settings)
 }
 
+/// Read-only, best effort. A loaded runtime limit takes priority over a
+/// catalog entry. Never infer context from a suffix in the model name.
+pub(crate) async fn detect_profile_context(
+    profile: &ProviderSettings,
+    key: Option<&str>,
+    catalog: &[crate::protocol::ModelInfo],
+) -> Option<u32> {
+    let entry = catalog.iter().find(|item| item.id == profile.model);
+    let mut probe = profile.clone();
+    let local = probe.local.as_mut()?;
+    // The manual setup menu defaults to a generic OpenAI-compatible server.
+    // Use its advertised runtime for metadata only. Never send a stored key
+    // to a server-root route selected by the catalog.
+    if local.runtime == crate::local::LocalRuntime::OpenAi
+        && key.is_none()
+        && let Some(runtime) = entry.and_then(|m| m.local_runtime)
+    {
+        local.runtime = runtime;
+    }
+    let loaded = if crate::local_runtime::context_probe_path(local.runtime).is_some() {
+        ProviderClient::connect(probe, key.map(str::to_owned))
+            .ok()?
+            .probe_local_context()
+            .await
+    } else {
+        None
+    };
+    let tokens = loaded.or_else(|| u32::try_from(entry?.context_length?).ok())?;
+    (crate::local::MIN_CONTEXT_TOKENS..=crate::local::MAX_CONTEXT_TOKENS)
+        .contains(&tokens)
+        .then_some(tokens)
+}
+
+pub(crate) fn set_context(profile: &mut ProviderSettings, tokens: u32) {
+    if let Some(local) = &mut profile.local {
+        local.context_tokens = tokens;
+        profile.max_output_tokens = profile.max_output_tokens.min(tokens / 4);
+    }
+}
+
+pub(crate) async fn init_profile_context(
+    profile: &mut ProviderSettings,
+    key: Option<&str>,
+    catalog: &[crate::protocol::ModelInfo],
+) {
+    if let Some(tokens) = detect_profile_context(profile, key, catalog).await {
+        set_context(profile, tokens);
+    }
+}
+
 pub(crate) fn profile_name(provider: &ProviderSettings) -> &str {
     provider
         .local

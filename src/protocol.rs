@@ -127,6 +127,10 @@ pub struct Completion {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModelInfo {
+    #[serde(skip)]
+    pub loaded: bool,
+    #[serde(skip)]
+    pub local_runtime: Option<crate::local::LocalRuntime>,
     pub id: String,
     pub name: String,
     pub supports_tools: Option<bool>,

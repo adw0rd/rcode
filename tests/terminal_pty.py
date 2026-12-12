@@ -120,14 +120,15 @@ class Terminal:
         return (self.grid.frame_complete and self.grid.alternate and "Контекст" in rows[-1]
                 and self.grid.cursor_visible and self.grid.row == self.grid.height - 4
                 and self.grid.col == 2 and not rows[-4].strip("│ ")
-                and rows[-5].startswith("╭ rcode") and rows[-4].startswith("│ ")
+                and rows[-5].startswith("╭ rcode") and "прервать" not in rows[-3] and rows[-4].startswith("│ ")
                 and rows[-3].startswith("╰"))
 
     def busy_ready(self):
         rows = self.grid.rows()
         tail = rows[-6:]
         return (self.grid.frame_complete and self.grid.alternate and "Контекст" in rows[-1]
-                and not self.grid.cursor_visible and any(r.startswith("╭ rcode") for r in tail)
+                and self.grid.cursor_visible and self.grid.row == self.grid.height - 4
+                and "прервать" in rows[-3] and rows[-5].startswith("╭ rcode")
                 and any(r.startswith("╰") for r in tail)
                 and not any(r.startswith("❯") and r.endswith("код") for r in tail))
 
@@ -249,6 +250,8 @@ class Fixture(LoopbackHTTPServer):
         self.lock = threading.Lock()
         self.cancel_started = threading.Event()
         self.release_cancel = threading.Event()
+        self.stream_waiting = threading.Event()
+        self.start_stream = threading.Event()
         self.stream_first = threading.Event()
         self.stream_second = threading.Event()
         self.release_stream_first = threading.Event()
@@ -681,6 +684,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(("data: " + json.dumps(value, ensure_ascii=False) + "\n\n").encode())
                 self.wfile.flush()
             try:
+                self.server.stream_waiting.set()
+                self.server.start_stream.wait(timeout=6)
                 # Longer than the credential-redaction lookbehind, so each
                 # fragment must become visible before the stream finishes.
                 event({"choices": [{"delta": {"content": "STREAM_FIRST " + "." * 48 + "\n"}, "finish_reason": None}]})
@@ -1065,7 +1070,21 @@ def main(binary):
             terminal.command("/diff", "Нет отслеживаемых файловых изменений")
 
             mark = terminal.mark()
+            before_stream = len(fixture.recorded())
             terminal.send("STREAM_REQUEST\r")
+            terminal.until(lambda: fixture.stream_waiting.is_set() and terminal.busy_ready(),
+                           "active composer before first SSE fragment")
+            terminal.send("незакончено\x1b[D")
+            def draft_visible():
+                return (terminal.grid.rows()[-4].strip("│ ") == "незакончено"
+                        and terminal.grid.cursor_visible and terminal.grid.col == 2 + len("незакончено") - 1)
+            terminal.until(draft_visible, "draft cursor while waiting for first SSE fragment")
+            terminal.send("\x1b[A")
+            terminal.until(lambda: terminal.grid.rows()[-4].strip("│ ") == "STREAM_REQUEST",
+                           "Up recalls latest prompt while thinking")
+            terminal.send("\x1b[B")
+            terminal.until(draft_visible, "Down restores unsent text and cursor")
+            fixture.start_stream.set()
             terminal.until(fixture.stream_first.is_set, "first SSE fragment sent")
             terminal.expect_body("STREAM_FIRST")
             terminal.until(terminal.busy_ready, "busy panel during unfinished SSE")
@@ -1074,12 +1093,12 @@ def main(binary):
                            "model step belongs in the last status row")
             assert not any("шаг 1" in row for row in terminal.grid.rows()[:-2]), terminal.dump()
             terminal.capture("stream_first")
-            terminal.send("foo")
-            terminal.drain()
-            assert terminal.busy_ready(), "Typing during SSE replaced busy panel with editor"
-            terminal.send("\x15")
-            terminal.drain()
-            assert terminal.busy_ready(), "Ctrl+U during busy must keep the busy panel"
+            assert draft_visible(), terminal.dump()
+            terminal.send("\x05\x15")
+            terminal.until(lambda: terminal.busy_ready() and not terminal.grid.rows()[-4].strip("│ "),
+                           "Ctrl+U clears the active composer during streaming")
+            terminal.send("незакончено\x1b[D")
+            terminal.until(draft_visible, "resume editing during streaming")
             fixture.release_stream_first.set()
             terminal.until(fixture.stream_second.is_set, "second SSE fragment sent")
             terminal.expect_body("STREAM_SECOND")
@@ -1093,6 +1112,11 @@ def main(binary):
                 assert terminal.busy_ready(), terminal.dump()
                 terminal.capture(f"stream_{width}x{height}")
             fixture.release_stream_second.set()
+            terminal.until(lambda: draft_visible() and "прервать" not in terminal.grid.rows()[-3]
+                           and "шаг 1/32" not in terminal.grid.rows()[-1], "unsent draft after streaming")
+            terminal.drain()
+            assert len(fixture.recorded()) == before_stream + 1, "unfinished prompt submitted"
+            terminal.send("\x03")
             terminal.editor_after("STREAM_SECOND", mark)
             terminal.expect_body("STREAM_SECOND")
             assert "шаг 1/32" not in terminal.grid.rows()[-1], terminal.dump()
@@ -1108,7 +1132,7 @@ def main(binary):
             terminal.until(terminal.busy_ready, "busy panel for queued typing")
             terminal.send("queued вопрос")
             terminal.drain()
-            terminal.until(lambda: "▸ queued вопрос" in terminal.text(mark),
+            terminal.until(lambda: terminal.grid.rows()[-4].strip("│ ") == "queued вопрос",
                            "draft row shown in the busy panel")
             terminal.send("\r")
             terminal.until(lambda: any("в очереди: 1 · ↑ вернуть" in row for row in terminal.grid.rows())
@@ -1119,12 +1143,12 @@ def main(binary):
                            and any("│ · вернуть на правку" in row for row in terminal.grid.rows()),
                            "second queued message preview")
             terminal.send("\x1b[A")
-            terminal.until(lambda: any("│ ▸ вернуть на правку" in row for row in terminal.grid.rows())
+            terminal.until(lambda: any("│ вернуть на правку" in row for row in terminal.grid.rows())
                            and any("в очереди: 1" in row for row in terminal.grid.rows())
                            and not any("│ · вернуть на правку" in row for row in terminal.grid.rows()),
                            "Up returns only the latest item to the busy draft")
             terminal.send("\x1b[200~ после вставки\x1b[201~")
-            terminal.until(lambda: any("│ ▸ вернуть на правку после вставки" in row for row in terminal.grid.rows()),
+            terminal.until(lambda: any("│ вернуть на правку после вставки" in row for row in terminal.grid.rows()),
                            "paste edits the recalled busy draft")
             fixture.release_busy.set()
             terminal.expect("BUSY_SECOND", mark)
@@ -1150,6 +1174,10 @@ def main(binary):
             assert terminal.busy_ready(), "Typing during HTTP request restored editor"
             terminal.capture("pending_http")
             terminal.send(b"\x03")
+            terminal.until(lambda: "Ход прерван" in terminal.text(mark)
+                           and terminal.grid.rows()[-4].strip("│ ") == "foo"
+                           and "прервать" not in terminal.grid.rows()[-3], "unsent text after cancellation")
+            terminal.send("\x03")
             terminal.editor_after("Ход прерван", mark)
             fixture.release_cancel.set()
             terminal.command("AFTER_CANCEL", "READY_RECOVERED")
@@ -1955,6 +1983,7 @@ def main(binary):
     finally:
         phase("cleanup start")
         fixture.release_cancel.set()
+        fixture.start_stream.set()
         fixture.release_stream_first.set()
         fixture.release_stream_second.set()
         fixture.release_agent.set()

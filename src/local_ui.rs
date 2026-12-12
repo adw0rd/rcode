@@ -733,6 +733,10 @@ pub(crate) async fn connect_with_secrets(
     profile.model = model;
     profile.validate()?;
     crate::model_route::ensure_route_free_of_secrets(store, &profile, &collect_live_secrets())?;
+    if existing_disk.is_none() {
+        crate::local_app::init_profile_context(&mut profile, pending_new_key.as_deref(), &models)
+            .await;
+    }
     let name = crate::local_app::profile_name(&profile).to_owned();
     let updated = match existing_disk {
         Some(initial_disk) => store.commit_local_profile_connect_with_secrets(

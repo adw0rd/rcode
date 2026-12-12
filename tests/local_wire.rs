@@ -437,11 +437,18 @@ async fn runtime_context_probe_reads_llamacpp_props_and_shrinks_budget() {
     let budget = client.clone().context_budget(0);
     assert_eq!(budget.context_tokens, Some(8192));
     assert_eq!(budget.max_output_tokens, Some(2048));
-    // MLX has no documented context endpoint: no request, profile value.
-    let mlx = Server::start(|_, _| panic!("no probe for mlx"));
+    let mlx = Server::start(|request, _| {
+        assert_eq!(request.path, "/health");
+        Response::json(
+            200,
+            json!({"loaded_model":"fixture-model","effective_context_limit":16384}),
+        )
+    });
     let client = ProviderClient::connect(profile(&mlx.base(), LocalRuntime::Mlx), None).unwrap();
-    assert_eq!(client.probe_local_context().await, None);
+    assert_eq!(client.refresh_local_context().await, None);
     assert!(mlx.requests().is_empty());
+    assert_eq!(client.probe_local_context().await, Some(16384));
+    assert_eq!(client.context_budget(0).context_tokens, Some(16384));
 }
 
 #[tokio::test]

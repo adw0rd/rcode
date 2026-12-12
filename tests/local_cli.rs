@@ -420,7 +420,13 @@ fn doctor_local_reports_profile_without_network_and_check_reads_runtime_context(
         ),
         _ => Response::json(404, json!({})),
     });
-    home.add("llama", &server.base(), "llamacpp", "m", &[]);
+    home.add(
+        "llama",
+        &server.base(),
+        "llamacpp",
+        "m",
+        &["--context-tokens", "32768"],
+    );
     let output = home.ok(&["doctor", "--json", "--profile", "llama"], None);
     let report = &of_type(&events(&output), "doctor")[0].clone();
     assert_eq!(report["local"], true);
@@ -523,7 +529,13 @@ fn small_server_context_warns_once_and_caps_output() {
         path if path.ends_with("/chat/completions") => text_reply("SMALL_OK"),
         _ => Response::json(404, json!({})),
     });
-    home.add("llama", &server.base(), "llamacpp", "m", &["--activate"]);
+    home.add(
+        "llama",
+        &server.base(),
+        "llamacpp",
+        "m",
+        &["--activate", "--context-tokens", "32768"],
+    );
     let project = home.project("project");
     let output = home.exec(&project, &["--provider", "local"], "привет");
     assert!(output.status.success(), "{}", text(&output));
@@ -1259,4 +1271,103 @@ fn local_thinking_control_covers_use_list_doctor_and_cli_override() {
     }
     assert!(cloud.requests().is_empty());
     no_cloud_key(&mlx);
+}
+
+#[test]
+fn new_profiles_use_loaded_context_or_catalog_for_selected_model() {
+    let home = Home::new();
+    let server = Server::start(|request, _| match request.path.as_str() {
+        "/props" => Response::json(200, json!({"default_generation_settings":{"n_ctx":131072}})),
+        "/health" => Response::json(
+            200,
+            json!({"loaded_model":"vl","effective_context_limit":262144}),
+        ),
+        "/api/ps" => Response::json(
+            200,
+            json!({"models":[{"model":"other","context_length":4096},{"model":"m:latest","context_length":8192}]}),
+        ),
+        "/v1/models" => Response::json(200, json!({"data":[{"id":"m","context_length":65536}]})),
+        _ => Response::json(404, json!({})),
+    });
+    let base = server.base();
+    for (name, runtime, model, tokens) in [
+        ("llama", "llamacpp", "m", 131072),
+        ("mlx", "mlx", "vl", 262144),
+        ("different", "mlx", "unknown-128k", 32768),
+        ("ol", "ollama", "m", 8192),
+        ("manual", "llamacpp", "m", 49152),
+        ("catalog", "openai", "", 65536),
+    ] {
+        let mut args = vec![
+            "local",
+            "add",
+            name,
+            "--runtime",
+            runtime,
+            "--base-url",
+            &base,
+            "--json",
+        ];
+        if !model.is_empty() {
+            args.extend(["--model", model]);
+        }
+        if name == "manual" {
+            args.extend(["--context-tokens", "49152"]);
+        }
+        let output = home.ok(&args, None);
+        let all = events(&output);
+        let row = of_type(&all, "local_profile")[0];
+        assert_eq!(row["context_tokens"], tokens, "{name}");
+        if name == "ol" {
+            assert_eq!(row["max_output_tokens"], 2048);
+        }
+    }
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/props")
+            .count(),
+        1
+    );
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn local_add_recognizes_nonstandard_ports_and_prefers_loaded_vision_model() {
+    let home = Home::new();
+    let server = Server::start(|request, _| match request.path.as_str() {
+        "/v1/models" => Response::json(
+            200,
+            json!({"data":[
+                {"id":"qwen4-mtp-128k","owned_by":"llamacpp","meta":{"n_ctx_train":1048576}},
+                {"id":"mlx-community/vl","loaded":true}
+            ]}),
+        ),
+        "/props" => Response::json(200, json!({"default_generation_settings":{"n_ctx":131072}})),
+        "/health" => Response::json(
+            200,
+            json!({"loaded_model":"mlx-community/vl","effective_context_limit":262144}),
+        ),
+        _ => Response::json(404, json!({})),
+    });
+    let base = server.base();
+    for (name, flags, runtime, ctx) in [
+        ("chat", vec![], "llamacpp", 131072),
+        (
+            "named",
+            vec!["--model", "qwen4-mtp-128k"],
+            "llamacpp",
+            131072,
+        ),
+        ("reader", vec!["--vision"], "mlx", 262144),
+    ] {
+        let mut args = vec!["local", "add", name, "--base-url", &base, "--json"];
+        args.extend(flags);
+        let all = events(&home.ok(&args, None));
+        let row = of_type(&all, "local_profile")[0];
+        assert_eq!(row["runtime"], runtime);
+        assert_eq!(row["context_tokens"], ctx);
+    }
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
 }

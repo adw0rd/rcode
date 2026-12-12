@@ -77,11 +77,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(("GET", self.path, self.headers.get("Authorization"), ""))
+        if self.path == "/health" and isinstance(self.server.models[0], dict):
+            return self.reply(200, {"loaded_model": self.server.models[1]["id"], "effective_context_limit": 131072})
         if self.path != "/v1/models":
             return self.reply(404, {"error": "not found"})
         if not self.authorized():
             return self.reply(401, {"error": "unauthorized"})
-        self.reply(200, {"data": [{"id": model} for model in self.server.models]})
+        self.reply(200, {"data": [model if isinstance(model, dict) else {"id": model} for model in self.server.models]})
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
@@ -121,6 +123,69 @@ def token_footer(terminal):
     return re.search(r"~[0-9.,k ]+/[0-9.,k ]+ ток\.", terminal.grid.rows()[-1]) is not None
 
 
+def vision_picker(binary, workspace, home, port, model, context):
+    home.mkdir(mode=0o700)
+    write_config(home, {"version": 1, "active": "custom", "providers": {"custom": {
+        "kind": "custom", "model": "cloud-model", "base_url": closed_base()}}})
+    terminal = LocalTerminal(binary, workspace, home, [])
+    name = f"vision-{port}"
+    path = home / "config.json"
+
+    def send(keys, label):
+        terminal.send(keys)
+        terminal.until(lambda: any(label in row for row in terminal.grid.rows()), label)
+
+    def preview(edit):
+        send("/vision\r", "Модель чтения изображений · провайдер")
+        send("\r", "Добавить сервер")
+        if edit:
+            send("Изменить\r", "Изменить профиль чтения")
+        send("\r", "Порт или URL [http" if edit else "Порт или URL · Enter")
+        send(str(port) + "\r", "загружена")
+        send("\r", "Сохранить и выбрать")
+        assert any(str(context) in row for row in terminal.grid.rows()), terminal.dump()
+
+    try:
+        terminal.until(terminal.editor_ready, "initial composer")
+        preview(False)
+        terminal.send("\r")
+        terminal.until(terminal.editor_ready, "saved vision profile")
+        terminal.assert_footer("cloud-model", "custom")
+        saved = json.loads(path.read_text())
+        assert saved["vision"] == {"provider": "local", "model": name}, saved
+        assert saved["active"] == "custom" and not saved["local"].get("active"), saved
+        target = saved["local"]["profiles"][name]
+        assert target["model"] == model and target["local"]["vision"], target
+        assert target["local"]["runtime"] == "mlx" and target["local"]["context_tokens"] == context
+        target["base_url"] = closed_base()
+        target["local"]["key_required"] = True
+        target["local"]["context_tokens"] = 32768
+        write_config(home, saved)
+        seed_orphan(home, name)
+        preview(True)
+        terminal.send("\x1b")
+        terminal.until(terminal.editor_ready, "cancel vision edit")
+        assert json.loads(path.read_text()) == saved
+        assert ORPHAN in (home / "credentials.json").read_text()
+        preview(True)
+        send("Контекст\r", "Контекст в токенах")
+        send("65536\r", "Сохранить и выбрать")
+        terminal.send("\r")
+        terminal.until(terminal.editor_ready, "edited vision profile")
+        updated = json.loads(path.read_text())
+        target = updated["local"]["profiles"][name]
+        assert target["base_url"] == f"http://127.0.0.1:{port}/v1", target
+        assert target["local"]["context_tokens"] == 65536, target
+        assert not target["local"].get("key_required"), target
+        assert ORPHAN not in (home / "credentials.json").read_text()
+        assert ORPHAN not in terminal.text()
+        terminal.assert_footer("cloud-model", "custom")
+        terminal.send("/exit\r")
+        terminal.finished()
+    finally:
+        terminal.close()
+
+
 def main(binary):
     fixture = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     fixture.daemon_threads = True
@@ -134,6 +199,12 @@ def main(binary):
             workspace = root / "project"
             workspace.mkdir()
             base = f"http://127.0.0.1:{fixture.server_port}/v1"
+
+            fixture.models = [{"id": "depth", "loaded": False}, {"id": "mlx-community/vl", "loaded": True}]
+            vision_picker(binary, workspace, root / "vision", fixture.server_port, "mlx-community/vl", 131072)
+            assert all(r[0] == "GET" and r[2] is None for r in fixture.requests), fixture.requests
+            fixture.models = ["model-b", "model-x"]
+            fixture.requests.clear()
 
             # 1. /provider local: active profile first, Enter keeps the previous model.
             home = root / "picker"

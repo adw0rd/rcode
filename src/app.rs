@@ -14804,13 +14804,10 @@ mod tests {
         let obs_snap = observations.as_ref().unwrap().lock().unwrap().snapshot();
         assert_eq!(obs_snap.clarifications.len(), 2);
         assert!(screen.claim_steer_next().is_none());
+        assert_eq!(screen.take_queue(), ["/status", "После слэш-команды"]);
         assert_eq!(
-            screen.take_queue(),
-            vec![
-                "/status".to_owned(),
-                "После слэш-команды".to_owned(),
-                "неотправленный черновик".to_owned(),
-            ]
+            screen.take_composer().buffer.text(),
+            "неотправленный черновик"
         );
         assert!(screen.take_queue().is_empty());
 

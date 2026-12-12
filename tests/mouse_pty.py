@@ -90,11 +90,34 @@ def main(binary):
                 assert terminal.grid.clipboard_writes[-1] == selected
                 mouse(terminal, 0, 0, row); mouse(terminal, 0, 0, row, release=True)
                 terminal.drain(); assert len(terminal.grid.clipboard_writes) == 3
-                # Mouse coordinates below history must not copy prompts or footer.
+                # Empty input and footer must not add anything to the clipboard.
                 mouse(terminal, 0, 0, terminal.grid.height - 4)
                 mouse(terminal, 32, 20, terminal.grid.height - 2)
                 mouse(terminal, 0, 20, terminal.grid.height - 2, release=True)
                 terminal.drain(); assert len(terminal.grid.clipboard_writes) == 3
+                draft = 'до привет 世界 после'
+                terminal.send(draft)
+                terminal.until(lambda: draft in terminal.grid.rows()[-4], 'input to select')
+                row = terminal.grid.height - 4
+                left, right = 2 + width('до '), 2 + width('до привет 世界')
+                mouse(terminal, 0, right, row)
+                mouse(terminal, 32, left, row)
+                mouse(terminal, 0, left, row, release=True)
+                terminal.until(lambda: terminal.grid.clipboard_writes[-1] == 'привет 世界', 'copy prompt fragment')
+                assert terminal.grid.col == 2 + width(draft) and draft in terminal.grid.rows()[-4]
+                terminal.send('\x03')
+                terminal.until(lambda: terminal.grid.clipboard_writes[-2:] == ['привет 世界'] * 2, 'Ctrl+C copies input')
+                terminal.send('\x15')
+                terminal.until(terminal.editor_ready, 'clear selected prompt')
+                multiline = 'я' * (terminal.grid.width - 5) + 'ю  \nвторая'
+                terminal.send('\x1b[200~' + multiline + '\x1b[201~')
+                terminal.until(lambda: 'вторая' in terminal.grid.rows()[-4], 'wrapped multiline input')
+                mouse(terminal, 0, 2, row - 2)
+                mouse(terminal, 32, 2 + width('вторая'), row)
+                mouse(terminal, 0, 2 + width('вторая'), row, release=True)
+                terminal.until(lambda: terminal.grid.clipboard_writes[-1] == multiline, 'soft wrap and literal newline')
+                terminal.send('\x15')
+                terminal.until(terminal.editor_ready, 'clear multiline draft')
                 terminal.resize(90, 22); terminal.drain()
                 terminal.assert_footer()
                 assert {1002, 1006}.issubset(terminal.grid.mouse_modes)
@@ -114,6 +137,17 @@ def main(binary):
                 count = len(terminal.grid.clipboard_writes)
                 terminal.send('WAIT_MOUSE_CANCEL\r')
                 terminal.until(lambda: server.waiting.is_set() and terminal.busy_ready(), 'busy cancellation fixture')
+                terminal.send('busy текст')
+                terminal.until(lambda: 'busy текст' in terminal.grid.rows()[-4], 'busy editor text')
+                row = terminal.grid.height - 4
+                mouse(terminal, 0, 2, row); mouse(terminal, 32, 6, row)
+                mouse(terminal, 0, 6, row, release=True)
+                terminal.until(lambda: terminal.grid.clipboard_writes[-1] == 'busy', 'copy while waiting')
+                terminal.send('\x03')
+                terminal.until(lambda: len(terminal.grid.clipboard_writes) == count + 2, 'copy instead of cancellation')
+                assert terminal.busy_ready()
+                terminal.send('\x15')
+                count += 2
                 mouse(terminal, 0, 120, 0); mouse(terminal, 32, 130, 0)
                 mouse(terminal, 0, 130, 0, release=True)
                 terminal.send('\x03')

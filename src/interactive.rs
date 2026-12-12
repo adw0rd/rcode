@@ -757,6 +757,7 @@ async fn select_model(
             if let Some(ref k) = draft_key {
                 extra_secrets.push(k.clone());
             }
+            let mut catalog = Vec::new();
             if auth_challenged {
                 let _ = events.refresh_keys(store);
                 let mut probe_secrets = events.secret_snapshot();
@@ -778,6 +779,7 @@ async fn select_model(
                         if let Some(ref k) = out.newly_entered_key {
                             extra_secrets.push(k.clone());
                         }
+                        catalog = out.models;
                         key_to_save = out.newly_entered_key;
                     }
                     Err(crate::local_ui::ConnectCatalogError::Fatal(err))
@@ -794,6 +796,7 @@ async fn select_model(
                 commit_secrets.push(k.clone());
             }
             crate::model_route::ensure_route_free_of_secrets(store, &next, &commit_secrets)?;
+            local_app::init_profile_context(&mut next, key_to_save.as_deref(), &catalog).await;
             let name = local_app::profile_name(&next).to_owned();
             let (updated, _) = store.commit_local_profile_add_with_secrets(
                 &name,
@@ -998,6 +1001,7 @@ async fn select_model(
     if is_draft_local {
         next.model = id.clone();
         next.validate()?;
+        local_app::init_profile_context(&mut next, draft_key_to_save.as_deref(), &fetched).await;
         let name = local_app::profile_name(&next).to_owned();
         let (updated, _) = store.commit_local_profile_add_with_secrets(
             &name,
@@ -2991,6 +2995,9 @@ pub(crate) async fn run(
         }
         let redacted = events.redact(input);
         composer.add_history(&redacted);
+        if let Some(screen) = crate::screen::current() {
+            screen.set_input_history(composer.history_snapshot());
+        }
         if let Some(history) = &input_history
             && let Err(error) = history.record(&redacted, |text| events.redact(text))
         {
@@ -3010,6 +3017,9 @@ pub(crate) async fn run(
                 );
             }
             events.pause();
+            if let Some(screen) = crate::screen::current() {
+                pending.extend(screen.take_queue());
+            }
             continue;
         }
         if let Some(skill) = start_skill_request(&skills, &menu, input)? {
@@ -3112,7 +3122,7 @@ pub(crate) async fn run(
                     }
                     Ok(())
                 },
-                "/vision"=>crate::vision::choose(rich,store,settings,events).await,
+                "/vision"=>crate::vision::choose(rich,store,settings,&session.provider,events).await,
                 "/websearch"=>crate::web_search::choose(rich,store,settings,events).await,
                 "/connect"|"/login"=>{let kind=args.first().map(|s|s.parse::<ProviderKind>()).transpose()?;let next=ui::connect_with_secrets(store,settings,kind,rich,None,&events.secret_snapshot(),Some(events.shared_secrets())).await?;commit_provider(store,settings,&mut active_disk_origin,session,client,events,ProviderEdit::Switch(next))?;runtime.refresh_routing_soft(store,settings,&session.provider,events);models.clear();Ok(())},
                 "/permissions"=>{

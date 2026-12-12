@@ -2,7 +2,7 @@
 use crate::{
     markdown,
     selection::{Point, Selection},
-    terminal::Footer,
+    terminal::{Footer, Input, PromptRows, ReadState},
     ui,
 };
 use anyhow::{Result, bail};
@@ -135,18 +135,72 @@ struct State {
     editor_events: VecDeque<Event>,
     selection: Option<TextSelection>,
     copy_hint: Option<String>,
-    draft: String,
-    draft_recalled: bool,
+    draft: ReadState,
+    input_history: Arc<Vec<String>>,
+    prompt: Option<PromptRows>,
     queued: VecDeque<String>,
     steer_claimed: bool,
     details_expanded: bool,
     details_available: bool,
 }
 struct TextSelection {
+    prompt_origin: Option<Point>,
     value: Selection,
     snapshot: Frame,
     size: (u16, u16),
 }
+impl TextSelection {
+    fn start(snapshot: Frame, point: Point, size: (u16, u16)) -> Option<Self> {
+        let (value, prompt_origin) = if point.row < snapshot.body_count {
+            let rows = snapshot.rows[..snapshot.body_count]
+                .iter()
+                .map(|r| r.0.clone())
+                .collect();
+            (Selection::new(rows, point), None)
+        } else {
+            let input = snapshot.prompt.as_ref()?;
+            let row = point.row.checked_sub(input.top)?;
+            if row >= input.lines.len() {
+                return None;
+            }
+            let start = Point {
+                row,
+                column: point.column.saturating_sub(input.left),
+            };
+            (
+                Selection::prompt(input.lines.clone(), input.wrapped.clone(), start),
+                Some(Point {
+                    row: input.top,
+                    column: input.left,
+                }),
+            )
+        };
+        Some(Self {
+            value,
+            prompt_origin,
+            snapshot,
+            size,
+        })
+    }
+
+    fn drag(&mut self, point: Point) {
+        let origin = self.prompt_origin.unwrap_or(Point { row: 0, column: 0 });
+        let last = self.value.rows.len().saturating_sub(1);
+        let row = point.row.saturating_sub(origin.row);
+        let column = if point.row < origin.row {
+            0
+        } else if row > last && self.prompt_origin.is_some() {
+            usize::MAX
+        } else {
+            point.column.saturating_sub(origin.column)
+        };
+        self.value.end = Point {
+            row: row.min(last),
+            column,
+        };
+    }
+}
+
 struct Inbound {
     event: Event,
     mode: Mode,
@@ -333,8 +387,9 @@ impl Screen {
                 editor_events: VecDeque::new(),
                 selection: None,
                 copy_hint: None,
-                draft: String::new(),
-                draft_recalled: false,
+                draft: ReadState::busy(),
+                input_history: Arc::default(),
+                prompt: None,
                 queued: VecDeque::new(),
                 steer_claimed: false,
                 details_expanded: false,
@@ -371,6 +426,9 @@ impl Screen {
         });
     }
     pub fn set_panel(&self, panel: Panel) {
+        self.set_panel_with_prompt(panel, None);
+    }
+    pub(crate) fn set_panel_with_prompt(&self, panel: Panel, prompt: Option<PromptRows>) {
         self.change(|s| {
             if s.mode != panel.mode {
                 s.picker_cancelled = false;
@@ -378,14 +436,25 @@ impl Screen {
             if s.mode != panel.mode && panel.mode != Mode::Editor {
                 s.input_epoch = s.input_epoch.wrapping_add(1);
             }
+            if let Some(selected) = &s.selection
+                && selected.prompt_origin.is_some()
+                && prompt
+                    .as_ref()
+                    .is_none_or(|input| input.lines != selected.value.rows)
+            {
+                s.selection = None;
+                s.copy_hint = None;
+            }
             s.mode = panel.mode;
             s.phase = None;
+            s.prompt = prompt;
             s.panel = Some(panel);
         });
     }
     pub fn clear_panel(&self) {
         self.change(|s| {
             s.panel = None;
+            s.prompt = None;
             s.picker_cancelled = false;
             s.mode = if s.mode == Mode::Approval {
                 Mode::Busy
@@ -606,6 +675,7 @@ impl Screen {
             }
             s.mode = Mode::Busy;
             s.panel = None;
+            s.prompt = None;
             s.phase = Some((flat(label), Instant::now()));
         });
     }
@@ -615,28 +685,33 @@ impl Screen {
     pub(crate) fn set_turn_step(&self, step: Option<(u32, u32)>) {
         self.change(|s| s.turn_step = step);
     }
-    /// Забирает сообщения и обычный черновик после хода.
+    /// В очередь попадают только явно отправленные сообщения.
     pub fn take_queue(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut out = Vec::new();
         self.change(|s| {
             out = std::mem::take(&mut s.queued).into();
-            if !s.draft_recalled && !s.draft.is_empty() {
-                out.push(std::mem::take(&mut s.draft));
-            }
             if s.mode == Mode::Busy {
                 s.mode = Mode::Transition;
             }
         });
         out
     }
-    pub(crate) fn take_recalled_draft(&self) -> Option<String> {
-        let mut draft = None;
-        self.change(|s| {
-            if std::mem::take(&mut s.draft_recalled) {
-                draft = Some(std::mem::take(&mut s.draft));
-            }
-        });
-        draft
+
+    pub(crate) fn set_input_history(&self, history: Arc<Vec<String>>) {
+        self.change(|s| s.input_history = history);
+    }
+
+    pub(crate) fn set_stash(&self, stash: Option<crate::terminal::Buffer>) {
+        self.change(|s| s.draft.stashed = stash);
+    }
+
+    pub(crate) fn take_composer(&self) -> ReadState {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Следующие события уже принадлежат обычному редактору, даже
+        // если он ещё не успел нарисовать первый кадр.
+        s.mode = Mode::Transition;
+        s.input_history = Arc::default();
+        std::mem::replace(&mut s.draft, ReadState::busy())
     }
 
     /// Резервирует первую готовую реплику для уточнения текущего хода.
@@ -922,6 +997,7 @@ impl Screen {
             s.anchor = None;
             // Гарантируем смену эпохи между соседними вопросами одной пачки.
             s.panel = None;
+            s.prompt = None;
             s.mode = Mode::Busy;
         });
         let mut options = spec.options.clone();
@@ -969,7 +1045,7 @@ impl Screen {
     }
     #[cfg(test)]
     pub(crate) fn set_draft_for_test(&self, text: impl Into<String>) {
-        self.change(|s| s.draft = text.into());
+        self.change(|s| s.draft.recall(&text.into()));
     }
     #[cfg(test)]
     pub(crate) fn history_text(&self) -> String {
@@ -1323,7 +1399,11 @@ impl AskPanel {
     }
 }
 
-fn horizontal_input_window(text: &str, cursor_byte: usize, max_cols: usize) -> (String, usize) {
+pub(crate) fn horizontal_input_window(
+    text: &str,
+    cursor_byte: usize,
+    max_cols: usize,
+) -> (String, usize) {
     let before = ui::safe(&text[..cursor_byte.min(text.len())]);
     let after = ui::safe(&text[cursor_byte.min(text.len())..]);
     let mut items: Vec<(&str, usize)> = Vec::new();
@@ -1564,6 +1644,7 @@ fn status(
 }
 #[derive(Debug, Clone)]
 struct Frame {
+    prompt: Option<PromptRows>,
     rows: Vec<(String, Paint)>,
     rich_rows: BTreeMap<usize, markdown::Row>,
     selection_ranges: BTreeMap<usize, Range<usize>>,
@@ -1659,16 +1740,6 @@ fn transcript_matches(rows: &[TranscriptRow], query: &str) -> Vec<usize> {
     matches.dedup();
     matches
 }
-fn busy_panel_height(s: &State, available: usize) -> usize {
-    let fixed = 3 + usize::from(!s.draft.is_empty()) + usize::from(!s.queued.is_empty());
-    let previews = s
-        .queued
-        .len()
-        .min(3)
-        .min(available.saturating_sub(fixed + 1));
-    fixed + previews
-}
-
 fn busy_row(prefix: &str, text: &str, width: usize) -> String {
     let inner = width.saturating_sub(4 + UnicodeWidthStr::width(prefix));
     let shown = clip(&flat(text), inner);
@@ -1676,81 +1747,82 @@ fn busy_row(prefix: &str, text: &str, width: usize) -> String {
     format!("│ {prefix}{shown}{} │", " ".repeat(padding))
 }
 
+fn busy_panel(s: &State, width: u16, height: u16) -> (Panel, Option<PromptRows>) {
+    let label = s
+        .phase
+        .as_ref()
+        .map(|(label, since)| {
+            let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            format!(
+                "{} {label} · {:.1}s",
+                spinner[(since.elapsed().as_millis() / 90 % 10) as usize],
+                since.elapsed().as_secs_f64()
+            )
+        })
+        .unwrap_or_else(|| {
+            if s.mode == Mode::Busy {
+                "Получаю ответ… · Esc — отменить".into()
+            } else {
+                "Готовлю поле ввода…".into()
+            }
+        });
+    let (mut panel, mut prompt) =
+        crate::terminal::busy_editor(&s.draft, &s.footer, width, height, &label);
+    let room = usize::from(panel_height(height)).saturating_sub(panel.rows.len() + 1);
+    if room > 0 && !s.queued.is_empty() {
+        let cells = usize::from(width.saturating_sub(1));
+        let action = if s.draft.buffer.text().is_empty() {
+            "↑ вернуть"
+        } else {
+            "Enter добавить"
+        };
+        let mut queue = vec![busy_row(
+            "",
+            &format!("в очереди: {} · {action}", s.queued.len()),
+            cells,
+        )];
+        let previews = (room - 1).min(3);
+        for text in s
+            .queued
+            .iter()
+            .skip(s.queued.len().saturating_sub(previews))
+        {
+            queue.push(busy_row("· ", &text.replace('\n', " ⏎ "), cells));
+        }
+        if let Some((row, _)) = &mut panel.cursor {
+            *row += queue.len();
+        }
+        if let Some(prompt) = &mut prompt {
+            prompt.top += queue.len();
+        }
+        panel
+            .styles
+            .splice(..0, std::iter::repeat_n(Paint::Muted, queue.len()));
+        panel.rows.splice(..0, queue);
+    }
+    (panel, prompt)
+}
+
 fn compose(s: &State, width: u16, height: u16) -> Frame {
+    let (mut panel, mut prompt) = match &s.panel {
+        Some(panel) => (panel.clone(), s.prompt.clone()),
+        None => busy_panel(s, width, height),
+    };
     let width = usize::from(width.saturating_sub(1));
     let height = usize::from(height.max(1));
     let footer_count = footer_rows(height);
     let available = height.saturating_sub(footer_count);
-    let mut panel = s.panel.clone().unwrap_or_else(|| {
-        let label = s
-            .phase
-            .as_ref()
-            .map(|(label, since)| {
-                let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-                format!(
-                    "{} {label} · {:.1}s",
-                    spinner[(since.elapsed().as_millis() / 90 % 10) as usize],
-                    since.elapsed().as_secs_f64()
-                )
-            })
-            .unwrap_or_else(|| {
-                if s.mode == Mode::Busy {
-                    "Получаю ответ… · Esc — отменить".into()
-                } else {
-                    "Готовлю поле ввода…".into()
-                }
-            });
-        let title = clip(" rcode ", width.saturating_sub(2));
-        let hint = clip(
-            " Esc/Ctrl+C — прервать · PgUp/PgDn — история ",
-            width.saturating_sub(2),
-        );
-        let mut rows = vec![
-            format!(
-                "╭{title}{}╮",
-                "─".repeat(width.saturating_sub(2 + UnicodeWidthStr::width(title.as_str())))
-            ),
-            busy_row("", &label, width),
-        ];
-        if !s.draft.is_empty() {
-            rows.push(busy_row("▸ ", &s.draft.replace('\n', " ⏎ "), width));
-        }
-        if !s.queued.is_empty() {
-            let action = if s.draft.is_empty() {
-                "↑ вернуть"
-            } else {
-                "Enter добавить"
-            };
-            rows.push(busy_row(
-                "",
-                &format!("в очереди: {} · {action}", s.queued.len()),
-                width,
-            ));
-            let previews = busy_panel_height(s, available) - rows.len() - 1;
-            for text in s.queued.iter().skip(s.queued.len() - previews) {
-                rows.push(busy_row("· ", &text.replace('\n', " ⏎ "), width));
-            }
-        }
-        rows.push(format!(
-            "╰{hint}{}╯",
-            "─".repeat(width.saturating_sub(2 + UnicodeWidthStr::width(hint.as_str())))
-        ));
-        let mut styles = vec![Paint::Muted; rows.len()];
-        styles[0] = Paint::Border;
-        styles[1] = Paint::Normal;
-        if !s.draft.is_empty() {
-            styles[2] = Paint::Normal;
-        }
-        Panel {
-            rows,
-            styles,
-            cursor: None,
-            mode: Mode::Busy,
-        }
-    });
     let panel_count = panel.rows.len().min(available);
     let panel_offset = panel.rows.len().saturating_sub(panel_count);
     let body_count = available.saturating_sub(panel_count);
+    if let Some(input) = &mut prompt {
+        if input.top < panel_offset {
+            prompt = None;
+        } else {
+            input.top += body_count;
+            input.top -= panel_offset;
+        }
+    }
     let mut rows = vec![(String::new(), Paint::Normal); height];
     let history = transcript(s, width);
     let mut rich_rows = BTreeMap::new();
@@ -1864,18 +1936,34 @@ fn compose(s: &State, width: u16, height: u16) -> Frame {
     if let Some(selection) = &s.selection
         && selection.size == ((width + 1) as u16, height as u16)
     {
-        for (i, row) in rows
-            .iter_mut()
-            .take(body_count.min(selection.snapshot.body_count))
-            .enumerate()
-        {
-            *row = selection.snapshot.rows[i].clone();
-            rich_rows.remove(&i);
-            if let Some(rich) = selection.snapshot.rich_rows.get(&i) {
-                rich_rows.insert(i, rich.clone());
+        if let Some(origin) = selection.prompt_origin {
+            // Выделение ввода не должно замораживать поток ответа.
+            if let Some(input) = &prompt
+                && input.lines == selection.value.rows
+            {
+                for i in 0..input.lines.len() {
+                    if let Some(range) = selection.value.range(i) {
+                        selection_ranges.insert(
+                            input.top + i,
+                            origin.column + range.start..origin.column + range.end,
+                        );
+                    }
+                }
             }
-            if let Some(range) = selection.value.range(i) {
-                selection_ranges.insert(i, range);
+        } else {
+            for (i, row) in rows
+                .iter_mut()
+                .take(body_count.min(selection.snapshot.body_count))
+                .enumerate()
+            {
+                *row = selection.snapshot.rows[i].clone();
+                rich_rows.remove(&i);
+                if let Some(rich) = selection.snapshot.rich_rows.get(&i) {
+                    rich_rows.insert(i, rich.clone());
+                }
+                if let Some(range) = selection.value.range(i) {
+                    selection_ranges.insert(i, range);
+                }
             }
         }
     }
@@ -1901,6 +1989,7 @@ fn compose(s: &State, width: u16, height: u16) -> Frame {
         }
     });
     Frame {
+        prompt,
         rows,
         rich_rows,
         selection_ranges,
@@ -2066,19 +2155,22 @@ fn render(frame: &Frame) -> io::Result<()> {
     queue!(out, EndSynchronizedUpdate)?;
     out.flush()
 }
-fn history_viewport_rows(s: &State, height: u16) -> usize {
+fn history_viewport_rows(s: &State, width: u16, height: u16) -> usize {
     let height = height.max(1) as usize;
     let available = height.saturating_sub(footer_rows(height));
     let panel = s
         .panel
         .as_ref()
-        .map_or_else(|| busy_panel_height(s, available), |p| p.rows.len())
+        .map_or_else(
+            || busy_panel(s, width, height as u16).0.rows.len(),
+            |p| p.rows.len(),
+        )
         .min(available);
     available.saturating_sub(panel)
 }
 fn maximum_scroll(s: &State, width: u16, height: u16) -> usize {
+    let body = history_viewport_rows(s, width, height);
     let width = width.saturating_sub(1) as usize;
-    let body = history_viewport_rows(s, height);
     let mut lines = s
         .history
         .iter()
@@ -2166,9 +2258,11 @@ fn route_at_size(screen: &Screen, event: Event, (width, height): (u16, u16)) {
                 .map(|a| max.saturating_sub(a))
                 .unwrap_or(s.scroll.min(max));
         }
-        let step = history_viewport_rows(&s, height)
-            .min(usize::from(height / 2))
-            .max(1);
+        let step = |state: &State| {
+            history_viewport_rows(state, width, height)
+                .min(usize::from(height / 2))
+                .max(1)
+        };
         match &event {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 let copy = has_selected_text(&s)
@@ -2199,10 +2293,10 @@ fn route_at_size(screen: &Screen, event: Event, (width, height): (u16, u16)) {
                         s.phase = Some(("Прерываю…".into(), Instant::now()));
                         deliver = false;
                     } else if s.mode != Mode::Picker && k.code == KeyCode::PageUp {
-                        s.scroll = s.scroll.saturating_add(step).min(100_000);
+                        s.scroll = s.scroll.saturating_add(step(&s)).min(100_000);
                         deliver = false;
                     } else if s.mode != Mode::Picker && k.code == KeyCode::PageDown {
-                        s.scroll = s.scroll.saturating_sub(step);
+                        s.scroll = s.scroll.saturating_sub(step(&s));
                         deliver = false;
                     } else if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::End
                     {
@@ -2214,54 +2308,22 @@ fn route_at_size(screen: &Screen, event: Event, (width, height): (u16, u16)) {
                         deliver = false;
                     } else if s.mode == Mode::Busy {
                         deliver = false;
-                        if k.modifiers.contains(KeyModifiers::CONTROL) {
-                            match k.code {
-                                KeyCode::Char('w') => {
-                                    while s.draft.ends_with(' ') || s.draft.ends_with('\n') {
-                                        s.draft.pop();
-                                    }
-                                    while !s.draft.is_empty()
-                                        && !s.draft.ends_with(' ')
-                                        && !s.draft.ends_with('\n')
-                                    {
-                                        s.draft.pop();
-                                    }
-                                }
-                                KeyCode::Char('u') => s.draft.clear(),
-                                _ => {}
-                            }
+                        if k.code == KeyCode::Up
+                            && k.modifiers.is_empty()
+                            && s.draft.buffer.text().is_empty()
+                            && let Some(text) = s.queued.pop_back()
+                        {
+                            s.draft.recall(&text);
                         } else {
-                            match k.code {
-                                KeyCode::Enter
-                                    if !k
-                                        .modifiers
-                                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
-                                {
-                                    if !s.draft.is_empty() {
-                                        let text = std::mem::take(&mut s.draft);
-                                        s.queued.push_back(text);
-                                    }
+                            let state = &mut *s;
+                            if let Some(Input::Submit(text)) =
+                                state.draft.key(*k, &state.input_history)
+                            {
+                                if !text.trim().is_empty() {
+                                    state.queued.push_back(text);
                                 }
-                                KeyCode::Enter => s.draft.push('\n'),
-                                KeyCode::Up if k.modifiers.is_empty() && s.draft.is_empty() => {
-                                    if let Some(text) = s.queued.pop_back() {
-                                        s.draft = text;
-                                        s.draft_recalled = true;
-                                    }
-                                }
-                                KeyCode::Char(ch)
-                                    if !k.modifiers.contains(KeyModifiers::CONTROL) =>
-                                {
-                                    s.draft.push(ch);
-                                }
-                                KeyCode::Backspace => {
-                                    s.draft.pop();
-                                }
-                                _ => {}
+                                state.draft.recall("");
                             }
-                        }
-                        if s.draft.is_empty() {
-                            s.draft_recalled = false;
                         }
                     }
                 }
@@ -2292,26 +2354,12 @@ fn route_at_size(screen: &Screen, event: Event, (width, height): (u16, u16)) {
                         s.selection = None;
                         s.copy_hint = None;
                         let frame = compose(&s, width, height);
-                        if usize::from(m.row) < frame.body_count
-                            && !m.modifiers.contains(KeyModifiers::SHIFT)
-                        {
-                            let rows = frame
-                                .rows
-                                .iter()
-                                .take(frame.body_count)
-                                .map(|r| r.0.clone())
-                                .collect();
-                            s.selection = Some(TextSelection {
-                                value: Selection::new(
-                                    rows,
-                                    Point {
-                                        row: m.row as usize,
-                                        column: m.column as usize,
-                                    },
-                                ),
-                                snapshot: frame,
-                                size: (width, height),
-                            });
+                        if !m.modifiers.contains(KeyModifiers::SHIFT) {
+                            let point = Point {
+                                row: m.row.into(),
+                                column: m.column.into(),
+                            };
+                            s.selection = TextSelection::start(frame, point, (width, height));
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left)
@@ -2319,11 +2367,10 @@ fn route_at_size(screen: &Screen, event: Event, (width, height): (u16, u16)) {
                         if let Some(selection) = &mut s.selection
                             && selection.value.dragging
                         {
-                            selection.value.end = Point {
-                                row: usize::from(m.row)
-                                    .min(selection.snapshot.body_count.saturating_sub(1)),
-                                column: usize::from(m.column).min(width.saturating_sub(1) as usize),
-                            };
+                            selection.drag(Point {
+                                row: m.row.into(),
+                                column: m.column.into(),
+                            });
                             if m.kind == MouseEventKind::Up(MouseButton::Left) {
                                 selection.value.dragging = false;
                                 if selection.value.text().is_empty() {
@@ -2347,8 +2394,7 @@ fn route_at_size(screen: &Screen, event: Event, (width, height): (u16, u16)) {
                 s.copy_hint = None;
                 if s.mode == Mode::Busy {
                     deliver = false;
-                    s.draft
-                        .push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                    s.draft.paste(text);
                 }
             }
             _ => {}
@@ -3078,8 +3124,8 @@ mod tests {
         let frame = compose(&s, 80, 24);
         assert!(frame.rows[23].0.contains("Контекст"));
         assert!(frame.rows[..19].iter().any(|r| r.0 == "partial"));
-        assert!(frame.rows[20].0.contains("Ожидаю API"));
-        assert!(frame.cursor.is_none());
+        assert!(frame.rows[19].0.contains("Ожидаю API"));
+        assert_eq!(frame.cursor, Some((20, 2)));
     }
     #[test]
     fn history_scroll_and_unicode_resize_preserve_anchors() {
@@ -3569,16 +3615,19 @@ mod tests {
         screen.set_draft_for_test("другой черновик");
         let up = Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         route_at_size(&screen, up.clone(), (80, 24));
-        assert_eq!(screen.state.lock().unwrap().draft, "другой черновик");
+        assert_eq!(
+            screen.state.lock().unwrap().draft.buffer.text(),
+            "другой черновик"
+        );
         screen.set_draft_for_test("");
         route_at_size(&screen, up, (80, 24));
-        assert_eq!(screen.state.lock().unwrap().draft, "последнее уточнение");
-        assert_eq!(screen.take_queue(), ["первое уточнение"]);
         assert_eq!(
-            screen.take_recalled_draft().as_deref(),
-            Some("последнее уточнение")
+            screen.state.lock().unwrap().draft.buffer.text(),
+            "последнее уточнение"
         );
-        assert!(screen.take_recalled_draft().is_none());
+        assert_eq!(screen.take_queue(), ["первое уточнение"]);
+        assert_eq!(screen.take_composer().buffer.text(), "последнее уточнение");
+        assert!(screen.take_composer().buffer.text().is_empty());
     }
 
     #[test]
@@ -3613,16 +3662,98 @@ mod tests {
         assert_eq!(claim.text(), "первое уточнение");
         claim.commit();
 
-        // Stops at /compact so FIFO order with "после команды" and unfinished draft is preserved!
+        // Команды сохраняют порядок, черновик остаётся в редакторе.
         assert!(screen.claim_steer_next().is_none());
+        assert_eq!(screen.take_queue(), ["/compact", "после команды"]);
         assert_eq!(
-            screen.take_queue(),
-            vec![
-                "/compact".to_owned(),
-                "после команды".to_owned(),
-                "недопечатанный черновик".to_owned(),
-            ]
+            screen.take_composer().buffer.text(),
+            "недопечатанный черновик"
         );
+    }
+
+    #[test]
+    fn busy_enter_queues_only_the_text_submitted_by_the_user() {
+        let screen = Screen::test_screen();
+        screen.busy("модель отвечает");
+        assert_eq!(screen.state.lock().unwrap().mode, Mode::Busy);
+
+        route_at_size(
+            &screen,
+            Event::Key(KeyEvent::new(KeyCode::Char('п'), KeyModifiers::NONE)),
+            (80, 24),
+        );
+        assert_eq!(screen.state.lock().unwrap().draft.buffer.text(), "п");
+
+        route_at_size(
+            &screen,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            (80, 24),
+        );
+
+        let state = screen.state.lock().unwrap();
+        assert!(state.draft.buffer.text().is_empty());
+        assert_eq!(state.queued.iter().collect::<Vec<_>>(), vec!["п"]);
+    }
+
+    #[test]
+    fn busy_input_survives_modal_and_handoff_without_implicit_submit() {
+        let screen = Screen::test_screen();
+        screen.busy("Думаю");
+        let size = (80, 24);
+        let key = |code| {
+            route_at_size(
+                &screen,
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                size,
+            )
+        };
+        route_at_size(&screen, Event::Paste("abc\r\nде".into()), size);
+        key(KeyCode::Left);
+        screen.set_panel(Panel {
+            mode: Mode::Approval,
+            ..editor()
+        });
+        key(KeyCode::Enter);
+        assert!(matches!(screen.event().unwrap(), Event::Key(_)));
+        screen.clear_panel();
+        key(KeyCode::Char('ж'));
+        assert!(screen.take_queue().is_empty());
+        let state = screen.take_composer();
+        assert_eq!(state.buffer.text(), "abc\nдже");
+        assert_eq!(state.buffer.cursor(), "abc\nдж".len());
+        key(KeyCode::Char('!'));
+        screen.set_panel(editor());
+        assert!(matches!(screen.event().unwrap(), Event::Key(k) if k.code == KeyCode::Char('!')));
+    }
+
+    #[test]
+    fn busy_history_crosses_multiline_entries_and_restores_cursor_after_handoff() {
+        let screen = Screen::test_screen();
+        let history = Arc::new(vec!["первый".to_owned(), "две\nстроки".to_owned()]);
+        screen.set_input_history(history.clone());
+        screen.busy("Думаю");
+        let key = |code| {
+            route_at_size(
+                &screen,
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                (80, 24),
+            )
+        };
+        screen.set_draft_for_test("кот");
+        key(KeyCode::Left);
+        key(KeyCode::Up);
+        key(KeyCode::Up);
+        assert!(screen.take_queue().is_empty());
+        let mut state = screen.take_composer();
+        assert_eq!(state.buffer.text(), "первый");
+        for expected in ["две\nстроки", "кот"] {
+            assert_eq!(
+                state.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &history),
+                None
+            );
+            assert_eq!(state.buffer.text(), expected);
+        }
+        assert_eq!(state.buffer.cursor(), "ко".len());
     }
 
     #[test]
@@ -3635,7 +3766,7 @@ mod tests {
             Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
             (80, 24),
         );
-        assert!(screen.state.lock().unwrap().draft.is_empty());
+        assert!(screen.state.lock().unwrap().draft.buffer.text().is_empty());
         drop(claim);
         assert_eq!(screen.take_queue(), ["одно уточнение"]);
     }
@@ -3651,10 +3782,7 @@ mod tests {
         );
         route_at_size(&screen, Event::Paste(" вставку\r\n".into()), (80, 24));
         assert!(screen.take_queue().is_empty());
-        assert_eq!(
-            screen.take_recalled_draft().as_deref(),
-            Some("вернуть вставку\n")
-        );
+        assert_eq!(screen.take_composer().buffer.text(), "вернуть вставку\n");
         screen.set_panel(editor());
         assert!(screen.event_timeout(Duration::ZERO).unwrap().is_none());
     }

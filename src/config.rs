@@ -554,6 +554,19 @@ impl fmt::Debug for Credential {
     }
 }
 
+pub(crate) enum LocalProfileWrite<'a> {
+    Add {
+        force: bool,
+        activate: bool,
+        allow_draft_model: bool,
+    },
+    Vision {
+        expected: Option<&'a ProviderSettings>,
+        expected_key: Option<&'a str>,
+        selection: &'a VisionSettings,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct ConfigStore {
     root: PathBuf,
@@ -1426,10 +1439,48 @@ impl ConfigStore {
         force: bool,
         activate: bool,
         allow_draft_model: bool,
+        profile: ProviderSettings,
+        new_key: Option<&str>,
+        extra_secrets: impl FnOnce() -> Vec<String>,
+    ) -> Result<(Settings, bool)> {
+        self.save_local_profile(
+            name,
+            LocalProfileWrite::Add {
+                force,
+                activate,
+                allow_draft_model,
+            },
+            profile,
+            new_key,
+            extra_secrets,
+        )
+    }
+
+    pub(crate) fn save_local_profile(
+        &self,
+        name: &str,
+        write: LocalProfileWrite<'_>,
         mut profile: ProviderSettings,
         new_key: Option<&str>,
         extra_secrets: impl FnOnce() -> Vec<String>,
     ) -> Result<(Settings, bool)> {
+        let (force, activate, allow_draft_model) = match write {
+            LocalProfileWrite::Add {
+                force,
+                activate,
+                allow_draft_model,
+            } => (force, activate, allow_draft_model),
+            LocalProfileWrite::Vision { .. } => {
+                if profile.kind != ProviderKind::Local
+                    || !profile.local.as_ref().is_some_and(|p| p.vision)
+                {
+                    bail!(
+                        "Для чтения изображений нужен локальный профиль с поддержкой изображений"
+                    );
+                }
+                (true, false, false)
+            }
+        };
         crate::local::validate_profile_name(name)?;
         if profile.ca_file.as_ref().is_some_and(|ca| !ca.is_absolute()) {
             bail!("Путь ca_file профиля local должен быть абсолютным");
@@ -1486,6 +1537,31 @@ impl ConfigStore {
         )?;
         crate::model_route::check_route_against_secret_dictionary(route_dict.as_ref(), &profile)?;
         let cred_slot = format!("{}{name}", crate::local::CREDENTIAL_PREFIX);
+        if let LocalProfileWrite::Vision {
+            expected,
+            expected_key,
+            selection,
+        } = write
+        {
+            if existing != expected
+                || &prev_settings.vision != selection
+                || (expected.is_some()
+                    && prev_credentials
+                        .providers
+                        .get(&cred_slot)
+                        .map(String::as_str)
+                        != expected_key)
+            {
+                bail!(
+                    "Профиль, ключ или выбор модели изменился в другом процессе. Повторите /vision"
+                );
+            }
+            if prev_settings.active == ProviderKind::Local
+                && prev_settings.local.active.as_deref() == Some(name)
+            {
+                bail!("Это основной профиль. Добавьте отдельный сервер через /vision");
+            }
+        }
         let kept_key = existing.is_some_and(|old| old.ca_file == profile.ca_file)
             && !moved
             && new_key.is_none()
@@ -1505,7 +1581,12 @@ impl ConfigStore {
             .local
             .profiles
             .insert(name.to_owned(), profile.clone());
-        if activate {
+        if matches!(write, LocalProfileWrite::Vision { .. }) {
+            settings.vision = VisionSettings {
+                provider: Some("local".into()),
+                model: Some(name.into()),
+            };
+        } else if activate {
             settings.remember_provider(&profile);
         } else if !allow_draft_model && settings.local.active.is_none() {
             settings.local.active = Some(name.to_owned());
