@@ -573,28 +573,45 @@ pub(crate) fn field(label: &str, default: &str, rich: bool) -> Result<Option<Str
     if !rich {
         return crate::ui::line(label, default).map(Some);
     }
+    picker_field(label, default, false)
+}
+
+pub(crate) fn secret_field(label: &str) -> Result<Option<String>> {
+    picker_field(label, "", true)
+}
+
+fn picker_field(label: &str, default: &str, hidden: bool) -> Result<Option<String>> {
     let _guard = TerminalGuard::enter()?;
     let mut frame = InlineFrame::new(crate::screen::Mode::Picker);
     let mut state = ReadState::busy();
     let hint = if default.is_empty() {
         String::new()
     } else {
-        format!(" [{default}]")
+        format!(" [{}]", flat(default))
     };
     loop {
         let (width, _) = terminal::size()?;
         let cells = usize::from(width.saturating_sub(1));
         let mut view = View::new();
         view.push(
-            border(&format!(" {label}{hint} · Enter · Esc "), cells, true),
+            border(
+                &format!(" {}{hint} · Enter · Esc ", flat(label)),
+                cells,
+                true,
+            ),
             RowStyle::Border,
             cells,
         );
-        let (value, col) = crate::screen::horizontal_input_window(
-            state.buffer.text(),
-            state.buffer.cursor(),
-            cells.saturating_sub(3),
-        );
+        // Never put a credential (even temporarily) in a rendered frame.
+        let (value, col) = if hidden {
+            (String::new(), 0)
+        } else {
+            crate::screen::horizontal_input_window(
+                state.buffer.text(),
+                state.buffer.cursor(),
+                cells.saturating_sub(3),
+            )
+        };
         view.cursor_row = view.rows.len();
         view.cursor_col = 2 + col;
         view.push(format!("› {value}"), RowStyle::Normal, cells);

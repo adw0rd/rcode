@@ -844,6 +844,7 @@ async fn select_model(
         models.clear();
         return Ok(());
     }
+    let manage_profiles = !force_provider && args.is_empty() && !switching_provider;
     let mut draft_key_to_save: Option<String> = None;
     let is_draft_local = pending_draft_local.is_some();
     let Some(mut fetched) = (if let Some((draft_key, auth_challenged)) = pending_draft_local.take()
@@ -882,7 +883,15 @@ async fn select_model(
             &next,
             &events.secret_snapshot(),
         )?;
-        let out = catalog(&mut candidate_client, events).await?;
+        let out = match catalog(&mut candidate_client, events).await {
+            Err(_) if manage_profiles => {
+                notice!(
+                    "Каталог недоступен. Можно подключить другой сервер или ввести ID модели вручную."
+                );
+                Some(Vec::new())
+            }
+            result => result?,
+        };
         for s in candidate_client.redaction_secrets() {
             events.remember(s);
         }
@@ -934,9 +943,16 @@ async fn select_model(
             },
         );
     }
-    let mut choices = fetched
+    enum ModelAction {
+        Select(usize),
+        Manual,
+        Connect,
+        EditLocal,
+    }
+    let mut items = fetched
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(index, m)| {
             let mut parts = vec![m.id.clone()];
             if let Some(n) = m.context_length {
                 parts.push(format!("контекст {}", presentation::number(n)));
@@ -952,43 +968,122 @@ async fn select_model(
             if m.supports_images == Some(true) {
                 parts.push("изображения".into());
             }
-            Choice {
-                label: m.name.clone(),
-                detail: parts.join(" · "),
-                enabled: m.supports_tools != Some(false),
-            }
+            (
+                Choice {
+                    label: m.name.clone(),
+                    detail: parts.join(" · "),
+                    enabled: m.supports_tools != Some(false),
+                },
+                ModelAction::Select(index),
+            )
         })
         .collect::<Vec<_>>();
-    choices.push(Choice {
-        label: "Ввести ID модели вручную".into(),
-        detail: "для новых или отсутствующих в списке моделей".into(),
-        enabled: true,
-    });
-    let current = fetched
+    if manage_profiles {
+        // Keep the current model first, with both actions visible even in a large catalog.
+        let at = usize::from(fetched.first().is_some_and(|m| m.id == next.model));
+        items.splice(
+            at..at,
+            [
+                (
+                    Choice {
+                        label: "+ Добавить модель".into(),
+                        detail: "/connect · подключить провайдера или локальный сервер".into(),
+                        enabled: true,
+                    },
+                    ModelAction::Connect,
+                ),
+                (
+                    Choice {
+                        label: "Изменить локальный профиль".into(),
+                        detail: if settings.local.profiles.is_empty() {
+                            "Сначала добавьте локальную модель"
+                        } else {
+                            "Адрес, модель, тип сервера и лимиты"
+                        }
+                        .into(),
+                        enabled: !settings.local.profiles.is_empty(),
+                    },
+                    ModelAction::EditLocal,
+                ),
+            ],
+        );
+    }
+    items.push((
+        Choice {
+            label: "Ввести ID модели вручную".into(),
+            detail: "для новых или отсутствующих в списке моделей".into(),
+            enabled: true,
+        },
+        ModelAction::Manual,
+    ));
+    let (choices, actions): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+    let current = choices
         .iter()
-        .position(|m| m.id == next.model)
+        .position(|choice| choice.enabled)
         .unwrap_or_default();
     let Some(selected) = choose(&format!("Модель · {kind}"), &choices, current, rich)?
     else {
         return Ok(());
     };
-    let id = if selected == fetched.len() {
-        let _ = events.refresh_keys(store);
-        let mut live_manual_secrets = events.secret_snapshot();
-        if let Some(ref k) = draft_key_to_save {
-            live_manual_secrets.push(k.clone());
+    let id = match actions[selected] {
+        ModelAction::Select(i) => fetched[i].id.clone(),
+        ModelAction::Connect | ModelAction::EditLocal => {
+            let next = if matches!(actions[selected], ModelAction::Connect) {
+                ui::connect_with_secrets(
+                    store,
+                    settings,
+                    None,
+                    rich,
+                    None,
+                    &events.secret_snapshot(),
+                    Some(events.shared_secrets()),
+                )
+                .await?
+            } else {
+                let Some(profile) = crate::local_ui::editor::edit_main(
+                    rich,
+                    store,
+                    settings,
+                    &session.provider,
+                    events,
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
+                profile
+            };
+            commit_provider(
+                store,
+                settings,
+                active_disk_origin,
+                session,
+                client,
+                events,
+                ProviderEdit::Switch(next),
+            )?;
+            models.clear();
+            return Ok(());
         }
-        let manual_default =
-            if crate::model_route::ensure_route_free_of_secrets(store, &next, &live_manual_secrets)
-                .is_ok()
+        ModelAction::Manual => {
+            let _ = events.refresh_keys(store);
+            let mut live_manual_secrets = events.secret_snapshot();
+            if let Some(ref k) = draft_key_to_save {
+                live_manual_secrets.push(k.clone());
+            }
+            let manual_default = if crate::model_route::ensure_route_free_of_secrets(
+                store,
+                &next,
+                &live_manual_secrets,
+            )
+            .is_ok()
             {
                 next.model.as_str()
             } else {
                 ""
             };
-        ui::line("ID модели", manual_default)?
-    } else {
-        fetched[selected].id.clone()
+            ui::connection_line("ID модели", manual_default)?
+        }
     };
     let _ = events.refresh_keys(store);
     let mut post_pick_secrets = events.secret_snapshot();
@@ -3333,6 +3428,15 @@ pub(crate) async fn run(
                 pending.extend(screen.take_queue());
             }
             if let Err(e) = result {
+                if matches!(
+                    command,
+                    "/connect" | "/login" | "/model" | "/models" | "/provider" | "/vision"
+                ) && e
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::Interrupted)
+                {
+                    continue;
+                }
                 events.emit("error", json!({"message":format!("{e:#}")}));
             }
             continue;

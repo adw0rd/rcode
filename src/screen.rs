@@ -56,6 +56,7 @@ pub enum Paint {
     Normal,
     Border,
     Muted,
+    Diagnostic,
     Selected,
     SelectedOption {
         start: usize,
@@ -81,6 +82,7 @@ pub struct Panel {
     pub mode: Mode,
 }
 enum History {
+    Welcome(crate::presentation::Welcome),
     Plain(String),
     Markdown(markdown::Markdown),
     Detailed {
@@ -90,25 +92,20 @@ enum History {
     },
 }
 impl History {
-    fn source(&self) -> &str {
-        match self {
-            Self::Plain(text) => text,
-            Self::Markdown(doc) => doc.source(),
-            Self::Detailed { compact, .. } => compact,
-        }
-    }
     fn size(&self) -> usize {
         match self {
+            Self::Welcome(w) => w.path.len() + w.provider.len() + w.model.len(),
+            Self::Plain(text) => text.len(),
+            Self::Markdown(doc) => doc.source().len(),
             Self::Detailed {
                 compact,
                 expanded,
                 pending,
             } => compact.len() + expanded.len() + pending.as_ref().map_or(0, String::len),
-            _ => self.source().len(),
         }
     }
     fn is_empty(&self) -> bool {
-        self.source().is_empty()
+        self.size() == 0
     }
 }
 struct State {
@@ -576,26 +573,29 @@ impl Screen {
     pub fn line(&self, text: &str) {
         self.append(&format!("{text}\n"));
     }
+    pub(crate) fn welcome(&self, welcome: crate::presentation::Welcome) {
+        self.push_block(History::Welcome(welcome));
+    }
     pub fn detailed_line(&self, compact: &str, expanded: &str) {
-        self.push_detail(History::Detailed {
+        self.push_block(History::Detailed {
             compact: ui::safe(compact),
             expanded: ui::safe(expanded),
             pending: None,
         });
     }
-    fn push_detail(&self, entry: History) {
+    fn push_block(&self, entry: History) {
         self.change(|s| {
             if s.history.back().is_some_and(History::is_empty) {
                 s.history.pop_back();
             }
             s.bytes += entry.size();
+            s.details_available |= matches!(entry, History::Detailed { .. });
             s.history.push_back(entry);
-            s.details_available = true;
             s.trim_history();
         });
     }
     pub(crate) fn start_command(&self, key: &str, short_heading: &str, full_heading: &str) {
-        self.push_detail(History::Detailed {
+        self.push_block(History::Detailed {
             compact: format!("{short_heading}\n  ↳ ожидает запуска"),
             expanded: format!("{full_heading}\n  ↳ ожидает запуска"),
             pending: Some(key.to_owned()),
@@ -1054,15 +1054,21 @@ impl Screen {
             .history
             .iter()
             .map(|entry| match entry {
-                History::Plain(text) => text.as_str(),
-                History::Markdown(doc) => doc.source().trim_end_matches('\n'),
+                History::Welcome(w) => w
+                    .rows(120)
+                    .iter()
+                    .map(markdown::Row::text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                History::Plain(text) => text.clone(),
+                History::Markdown(doc) => doc.source().trim_end_matches('\n').to_owned(),
                 History::Detailed {
                     compact, expanded, ..
                 } => {
                     if state.details_expanded {
-                        expanded
+                        expanded.clone()
                     } else {
-                        compact
+                        compact.clone()
                     }
                 }
             })
@@ -1653,11 +1659,21 @@ struct Frame {
 }
 struct TranscriptRow {
     text: String,
+    paint: Option<Paint>,
     rich: Option<markdown::Row>,
     wraps_previous: bool,
 }
 
 impl TranscriptRow {
+    fn rich(row: markdown::Row) -> Self {
+        Self {
+            text: row.text(),
+            paint: None,
+            wraps_previous: row.wraps_previous,
+            rich: Some(row),
+        }
+    }
+
     fn search_text(&self) -> &str {
         match &self.rich {
             Some(row) => &self.text[row.search_prefix..self.text.len() - row.search_suffix],
@@ -1666,13 +1682,14 @@ impl TranscriptRow {
     }
 }
 
-fn append_wrapped(rows: &mut Vec<TranscriptRow>, text: &str, width: usize) {
+fn append_wrapped(rows: &mut Vec<TranscriptRow>, text: &str, width: usize, paint: Option<Paint>) {
     rows.extend(
         wrap(text, width)
             .into_iter()
             .enumerate()
             .map(|(index, text)| TranscriptRow {
                 text,
+                paint,
                 rich: None,
                 wraps_previous: index > 0,
             }),
@@ -1684,14 +1701,11 @@ fn transcript(s: &State, width: usize) -> Vec<TranscriptRow> {
     for entry in &s.history {
         match entry {
             History::Plain(text) => {
-                append_wrapped(&mut rows, text, width);
+                append_wrapped(&mut rows, text, width, None);
             }
+            History::Welcome(w) => rows.extend(w.rows(width).into_iter().map(TranscriptRow::rich)),
             History::Markdown(doc) => {
-                rows.extend(doc.rows(width).iter().map(|row| TranscriptRow {
-                    text: row.text(),
-                    rich: Some(row.clone()),
-                    wraps_previous: row.wraps_previous,
-                }))
+                rows.extend(doc.rows(width).iter().cloned().map(TranscriptRow::rich))
             }
             History::Detailed {
                 compact, expanded, ..
@@ -1702,7 +1716,20 @@ fn transcript(s: &State, width: usize) -> Vec<TranscriptRow> {
                     compact
                 };
                 for line in text.split('\n') {
-                    append_wrapped(&mut rows, line, width);
+                    // Classify the host prefix before wrapping. A continuation
+                    // inherits the stream color even if it starts with a symbol.
+                    let paint = if line.starts_with(crate::presentation::DIAGNOSTIC_PREFIX) {
+                        Paint::Diagnostic
+                    } else if line.starts_with("  ● $ ") {
+                        Paint::Border
+                    } else if line.starts_with("  ⚠ ")
+                        || (line.starts_with("  ↳ ") && line.contains("ошибка"))
+                    {
+                        Paint::Error
+                    } else {
+                        Paint::Muted
+                    };
+                    append_wrapped(&mut rows, line, width, Some(paint));
                 }
             }
         }
@@ -1837,6 +1864,7 @@ fn compose(s: &State, width: u16, height: u16) -> Frame {
         let TranscriptRow {
             text: line,
             rich: rich_row,
+            paint,
             ..
         } = row;
         if s.search_row == Some(((width + 1) as u16, start + i)) {
@@ -1847,19 +1875,22 @@ fn compose(s: &State, width: u16, height: u16) -> Frame {
             rows[i] = (line, Paint::Normal);
             continue;
         }
-        let paint =
-            if line.starts_with("❯") || line.starts_with("✦") || line.trim_start().starts_with('●')
-            {
-                Paint::Border
-            } else if line.starts_with("! ") {
-                Paint::ShellInput(0)
-            } else if line.starts_with("✗") || line.starts_with("Ошибка") {
-                Paint::Error
-            } else if line.starts_with('✓') || line.starts_with('+') {
-                Paint::Success
-            } else {
-                Paint::Normal
-            };
+        let paint = if let Some(paint) = paint {
+            paint
+        } else if line.starts_with("❯")
+            || line.starts_with("✦")
+            || line.trim_start().starts_with('●')
+        {
+            Paint::Border
+        } else if line.starts_with("! ") {
+            Paint::ShellInput(0)
+        } else if line.starts_with("✗") || line.starts_with("Ошибка") {
+            Paint::Error
+        } else if line.starts_with('✓') || line.starts_with('+') {
+            Paint::Success
+        } else {
+            Paint::Normal
+        };
         rows[i] = (line, paint);
     }
     for (i, line) in panel
@@ -2107,6 +2138,9 @@ fn render(frame: &Frame) -> io::Result<()> {
                             queue!(out, SetForegroundColor(Color::Cyan))?
                         }
                         markdown::Tone::Muted => queue!(out, SetForegroundColor(Color::Grey))?,
+                        markdown::Tone::Palette(index) => {
+                            queue!(out, SetForegroundColor(Color::AnsiValue(index)))?
+                        }
                         markdown::Tone::Normal => {}
                     }
                 }
@@ -2128,6 +2162,7 @@ fn render(frame: &Frame) -> io::Result<()> {
         match paint {
             Paint::Border => queue!(out, SetForegroundColor(Color::Cyan))?,
             Paint::Muted => queue!(out, SetForegroundColor(Color::Grey))?,
+            Paint::Diagnostic => queue!(out, SetForegroundColor(Color::Yellow))?,
             Paint::Selected => queue!(
                 out,
                 SetBackgroundColor(Color::DarkCyan),
@@ -2175,6 +2210,7 @@ fn maximum_scroll(s: &State, width: u16, height: u16) -> usize {
         .history
         .iter()
         .map(|entry| match entry {
+            History::Welcome(w) => w.rows(width).len(),
             History::Plain(text) => wrap(text, width).len(),
             History::Markdown(doc) => doc.rows(width).len(),
             History::Detailed {
@@ -2779,11 +2815,28 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_command_rows_keep_their_stream_style() {
+        let screen = Screen::test_screen();
+        screen.detailed_line(
+            "  ● $ test\n    └ ● stdout\n    │ diagnostic text that wraps\n  ↳ exit 1 · ошибка",
+            "",
+        );
+        let state = screen.state.lock().unwrap();
+        let rows = transcript(&state, 20);
+        assert_eq!(rows[0].paint, Some(Paint::Border));
+        assert_eq!(rows[1].paint, Some(Paint::Muted));
+        assert_eq!(rows[2].paint, Some(Paint::Diagnostic));
+        assert_eq!(rows[3].paint, Some(Paint::Diagnostic));
+        assert!(rows[3].wraps_previous);
+        assert_eq!(rows[4].paint, Some(Paint::Error));
+    }
+
+    #[test]
     fn control_o_toggles_only_the_rendered_tool_details() {
         let screen = Screen::test_screen();
         screen.detailed_line(
             "↳ run_command · exit 2 · ошибка",
-            "↳ run_command · exit 2 · ошибка\n  stderr:\n    Подтвердите действие флагом --yes",
+            "↳ run_command · exit 2 · ошибка\n    │ Подтвердите действие флагом --yes",
         );
         assert!(!screen.history_text().contains("--yes"));
         {

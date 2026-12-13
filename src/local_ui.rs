@@ -1,6 +1,8 @@
 //! Interactive choice of a local profile: saved profiles, discovery on the
 //! fixed loopback ports, or a manual loopback address. Keys are asked only
 //! when the server rejects an unauthenticated request.
+pub(crate) mod editor;
+
 use crate::{
     config::{ConfigStore, CredentialState, ProviderSettings, Settings},
     local::{LocalRuntime, endpoint_identity, profile_settings, validate_local_endpoint},
@@ -205,7 +207,7 @@ pub(crate) async fn choose_profile_choice_with_secrets(
     });
     choices.push(Choice {
         label: "Добавить адрес вручную".into(),
-        detail: "OpenAI-совместимый сервер на 127.0.0.1, localhost или ::1".into(),
+        detail: "Порт или URL · 18092, :18092 или 127.0.0.1:18092".into(),
         enabled: true,
     });
     let Some(index) = choose("Локальная модель · профиль", &choices, 0, rich)?
@@ -257,7 +259,7 @@ pub(crate) async fn choose_profile_choice_with_secrets(
         }
         profile
     } else {
-        manual_profile(settings, rich)?
+        manual_profile(store, settings, rich, extra_secrets).await?
     };
     if let Some(ca) = ca_override {
         created.ca_file = Some(crate::model_route::normalize_ca_path(ca));
@@ -275,7 +277,7 @@ pub(crate) async fn choose_profile_choice_with_secrets(
         .as_ref()
         .is_some_and(|local| local.key_required);
     let typed_key = if auth_challenged {
-        let key = ui::password(&format!(
+        let key = ui::connection_password(&format!(
             "Ключ локального сервера для профиля {name} (ввод скрыт): "
         ))?;
         crate::local::validate_key(&key)?;
@@ -326,9 +328,20 @@ async fn discover_and_choose(rich: bool) -> Result<Option<Discovered>> {
     Ok(choose("Найденные локальные серверы", &choices, 0, rich)?.map(|index| found[index].clone()))
 }
 
-fn manual_profile(settings: &Settings, rich: bool) -> Result<ProviderSettings> {
-    let url = ui::line("Адрес API", "http://127.0.0.1:8080/v1")?;
-    validate_local_endpoint(&url)?;
+async fn manual_profile(
+    store: &ConfigStore,
+    settings: &Settings,
+    rich: bool,
+    secrets: &[String],
+) -> Result<ProviderSettings> {
+    let input = ui::connection_line("Адрес API · порт или URL", "8080")?;
+    let url = crate::local_app::resolve_address(store, &input, secrets).await?;
+    let port = validate_local_endpoint(&url)?.port_or_known_default();
+    let default_runtime = match port {
+        Some(11434) => LocalRuntime::Ollama,
+        Some(1234) => LocalRuntime::LmStudio,
+        _ => LocalRuntime::OpenAi,
+    };
     let runtimes = LocalRuntime::all();
     let choices: Vec<Choice> = runtimes
         .iter()
@@ -338,14 +351,26 @@ fn manual_profile(settings: &Settings, rich: bool) -> Result<ProviderSettings> {
             enabled: true,
         })
         .collect();
-    let Some(index) = choose("Сервер", &choices, runtimes.len() - 1, rich)? else {
+    let Some(index) = choose(
+        &format!(
+            "Сервер · {}",
+            crate::model_route::redact_route_display_field(store, secrets, &url)
+        ),
+        &choices,
+        runtimes
+            .iter()
+            .position(|r| *r == default_runtime)
+            .unwrap_or_default(),
+        rich,
+    )?
+    else {
         bail!(std::io::Error::new(
             std::io::ErrorKind::Interrupted,
             "Подключение отменено"
         ));
     };
     let runtime = runtimes[index];
-    let name = ui::line("Имя профиля", &settings.local.unique_name(runtime.as_str()))?;
+    let name = ui::connection_line("Имя профиля", &settings.local.unique_name(runtime.as_str()))?;
     crate::local::validate_profile_name(&name)?;
     if settings.local.profiles.contains_key(&name) {
         bail!("Профиль {name} уже существует");
@@ -425,7 +450,7 @@ pub(crate) async fn catalog_with_key(
                     expected_disk.unwrap_or(profile),
                 )
                 .map_err(ConnectCatalogError::Fatal)?;
-                let value = ui::password(&format!(
+                let value = ui::connection_password(&format!(
                     "Сервер требует ключ. Ключ профиля {name} (ввод скрыт): "
                 ))
                 .map_err(ConnectCatalogError::Fatal)?;
@@ -565,7 +590,7 @@ pub(crate) async fn catalog_for_connect(
             {
                 auth_challenged = true;
                 let name = verify_unchanged()?;
-                let value = ui::password(&format!(
+                let value = ui::connection_password(&format!(
                     "Сервер требует ключ. Ключ профиля {name} (ввод скрыт): "
                 ))
                 .map_err(ConnectCatalogError::Fatal)?;
@@ -672,22 +697,19 @@ pub(crate) async fn connect_with_secrets(
     if let Some(ref k) = initial_key {
         pre_catalog_secrets.push(k.clone());
     }
-    if let Some(screen) = crate::screen::current() {
-        screen.busy("Получаю список моделей");
-    }
-    let catalog = catalog_for_connect(
-        store,
-        existing_disk.as_ref(),
-        &profile,
-        initial_key,
-        pre_challenged_auth,
-        server_known_protected,
-        &pre_catalog_secrets,
+    let catalog = crate::local_app::connection_request(
+        "Получаю список моделей",
+        catalog_for_connect(
+            store,
+            existing_disk.as_ref(),
+            &profile,
+            initial_key,
+            pre_challenged_auth,
+            server_known_protected,
+            &pre_catalog_secrets,
+        ),
     )
-    .await;
-    if let Some(screen) = crate::screen::current() {
-        screen.pause();
-    }
+    .await?;
     let mut extra_secrets = pre_catalog_secrets;
     let mut pending_new_key: Option<String> = None;
     let mut verified_noauth = false;

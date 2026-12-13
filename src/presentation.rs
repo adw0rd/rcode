@@ -77,7 +77,7 @@ fn output_excerpt(text: &str, max: usize) -> Vec<String> {
     let mut lines: Vec<String> = text.lines().take(max).map(|s| clip(s, 200)).collect();
     let rest = text.lines().count().saturating_sub(max);
     if rest > 0 {
-        lines.push(format!("… ещё {rest} строк"));
+        lines.push(hidden_lines(rest, false));
     }
     lines
 }
@@ -120,47 +120,78 @@ fn command_receipt(content: &str, is_error: bool) -> Option<(String, String)> {
     if truncated {
         heading.push_str(" · вывод ограничен");
     }
-    let (compact, mut expanded) = command_output(
-        heading,
-        value["stdout"].as_str().unwrap_or_default(),
-        value["stderr"].as_str().unwrap_or_default(),
-        false,
-    );
+    let stdout = value["stdout"].as_str().unwrap_or_default();
+    let stderr = value["stderr"].as_str().unwrap_or_default();
+    let view = if failure || truncated || exit_code != Some(0) {
+        CommandView::ShowStatus
+    } else {
+        CommandView::Success
+    };
+    let (compact, mut expanded) = command_output(&heading, stdout, stderr, view);
     if truncated {
         expanded.push_str("\n  ⚠ Показана сохранённая часть вывода");
     }
     Some((compact, expanded))
 }
 
-fn command_output(heading: String, stdout: &str, stderr: &str, running: bool) -> (String, String) {
-    let mut compact = heading.clone();
-    let mut expanded = heading;
-    for (label, output) in [("stdout", stdout), ("stderr", stderr)] {
-        if output.is_empty() {
-            continue;
-        }
-        let lines = if running {
-            let mut tail: Vec<_> = output.lines().rev().take(2).collect();
-            tail.reverse();
-            let hidden = output.lines().count() - tail.len();
-            let mut lines = Vec::new();
-            if hidden > 0 {
-                lines.push(format!("… ещё {hidden} строк выше"));
-            }
-            lines.extend(tail.into_iter().map(|line| clip(line, 200)));
-            lines
-        } else {
-            output_excerpt(output, 2)
+pub(crate) const DIAGNOSTIC_PREFIX: &str = "    │ ";
+
+#[derive(PartialEq, Eq)]
+enum CommandView {
+    Running,
+    Success,
+    ShowStatus,
+}
+
+fn hidden_lines(count: usize, running: bool) -> String {
+    let noun = match (count % 100, count % 10) {
+        (11..=14, _) => "строк",
+        (_, 1) => "строка",
+        (_, 2..=4) => "строки",
+        _ => "строк",
+    };
+    let position = if running { " выше" } else { "" };
+    format!("… ещё {count} {noun}{position}")
+}
+
+fn command_output(
+    heading: &str,
+    stdout: &str,
+    stderr: &str,
+    view: CommandView,
+) -> (String, String) {
+    let running = view == CommandView::Running;
+    let mut compact = Vec::new();
+    let mut expanded = heading.to_owned();
+    for (diagnostic, output) in [(false, stdout), (true, stderr)] {
+        let prefix = |first| match (diagnostic, first) {
+            (true, _) => DIAGNOSTIC_PREFIX,
+            (false, true) => "    └ ",
+            (false, false) => "      ",
         };
-        for line in lines {
-            compact.push_str(&format!("\n  {label}: {line}"));
+        for (index, line) in output.lines().enumerate() {
+            expanded.push('\n');
+            expanded.push_str(prefix(index == 0));
+            expanded.push_str(line);
         }
-        expanded.push_str(&format!("\n  {label}:"));
-        for line in output.lines() {
-            expanded.push_str(&format!("\n    {line}"));
+        let visible = output.trim_matches(['\r', '\n']);
+        let hidden = visible.lines().count().saturating_sub(2);
+        let mut push = |line: &str, first| compact.push(format!("{}{line}", prefix(first)));
+        if running && hidden > 0 {
+            push(&hidden_lines(hidden, true), true);
+        }
+        let skip = if running { hidden } else { 0 };
+        for (index, line) in visible.lines().skip(skip).take(2).enumerate() {
+            push(&clip(line, 200), index == 0 && skip == 0);
+        }
+        if !running && hidden > 0 {
+            push(&hidden_lines(hidden, false), false);
         }
     }
-    (compact, expanded)
+    if view != CommandView::Success || compact.is_empty() {
+        compact.insert(0, heading.to_owned());
+    }
+    (compact.join("\n"), expanded)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -170,7 +201,8 @@ pub(crate) fn live_command_output(
     stdout: &str,
     stderr: &str,
 ) {
-    let (compact, expanded) = command_output("  ↳ выполняется".into(), stdout, stderr, true);
+    let (compact, expanded) =
+        command_output("  ↳ выполняется", stdout, stderr, CommandView::Running);
     screen.update_command(key, &compact, &expanded, false);
 }
 pub fn tone(text: &str, code: &str, rich: bool) -> String {
@@ -803,6 +835,9 @@ impl Human {
         }
     }
 }
+mod welcome;
+pub(crate) use welcome::Welcome;
+
 pub fn welcome(root: &std::path::Path, provider: &str, model: &str, rich: bool) {
     welcome_to(
         root,
@@ -819,69 +854,65 @@ fn welcome_to(
     rich: bool,
     screen: Option<&crate::screen::Screen>,
 ) {
-    if let Some(screen) = screen {
-        screen.line(&format!(
-            "rcode {} · {} / {}",
-            env!("CARGO_PKG_VERSION"),
-            ui::safe(provider),
-            ui::safe(model),
-        ));
-        screen.line(&ui::safe(&root.display().to_string()));
-        screen.line("/ меню · /model модель · /effort глубина · /help справка");
-        return;
-    }
-    if !rich {
+    if !rich && screen.is_none() {
         eprintln!(
-            "rcode {} · {provider} / {}\n{}\n/help — команды",
+            "rcode {} · {} / {}\n{}\n/help — команды",
             env!("CARGO_PKG_VERSION"),
-            ui::safe(model),
-            root.display()
+            inline(provider, usize::MAX),
+            inline(model, usize::MAX),
+            inline(&root.display().to_string(), usize::MAX)
         );
         return;
     }
-    let width = crossterm::terminal::size()
-        .map_or(80, |s| s.0 as usize)
-        .saturating_sub(2)
-        .clamp(8, 76);
-    let title = clip(
-        &format!(" rcode {} ", env!("CARGO_PKG_VERSION")),
-        width.saturating_sub(2),
-    );
-    let pad = width.saturating_sub(2 + unicode_width::UnicodeWidthStr::width(title.as_str()));
-    eprintln!(
-        "\n{}",
-        tone(&format!("╭{title}{}╮", "─".repeat(pad)), "38;5;110", true)
-    );
-    for content in [format!("{provider} / {model}"), root.display().to_string()] {
-        let content = clip(
-            &content.replace('\n', "\\n").replace('\t', "\\t"),
-            width.saturating_sub(4),
-        );
-        let pad = width.saturating_sub(4 + unicode_width::UnicodeWidthStr::width(content.as_str()));
-        eprintln!("│ {content}{} │", " ".repeat(pad));
+    let welcome = Welcome {
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        path: root.display().to_string(),
+    };
+    if let Some(screen) = screen {
+        screen.welcome(welcome);
+    } else {
+        let width = crossterm::terminal::size().map_or(80, |s| s.0 as usize);
+        for row in welcome.rows(width.saturating_sub(1)) {
+            eprintln!("{}", row.text());
+        }
     }
-    eprintln!(
-        "{}",
-        tone(
-            &format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
-            "38;5;110",
-            true
-        )
-    );
-    eprintln!(
-        "  {}",
-        tone(
-            "/ меню · /model модель · /effort глубина · /help справка",
-            "2",
-            true
-        )
-    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn command_preview_groups_streams_and_keeps_status_when_needed() {
+        let receipt =
+            json!({"exit_code":0, "stdout":"one\ntwo\nthree\nfour\n", "stderr":"\nnote\n"});
+        let (compact, expanded) = command_receipt(&receipt.to_string(), false).unwrap();
+        assert_eq!(
+            compact,
+            "    └ one\n      two\n      … ещё 2 строки\n    │ note"
+        );
+        assert_eq!(
+            expanded,
+            "  ↳ exit 0 · успешно\n    └ one\n      two\n      three\n      four\n    │ \n    │ note"
+        );
+        let (live, _) = command_output(
+            "  ↳ выполняется",
+            "one\ntwo\nthree\n",
+            "",
+            CommandView::Running,
+        );
+        assert_eq!(
+            live,
+            "  ↳ выполняется\n    └ … ещё 1 строка выше\n      two\n      three"
+        );
+        assert_eq!(
+            command_receipt(r#"{"exit_code":0}"#, false).unwrap().0,
+            "  ↳ exit 0 · успешно"
+        );
+        assert_eq!(hidden_lines(11, false), "… ещё 11 строк");
+        assert_eq!(hidden_lines(21, false), "… ещё 21 строка");
+    }
     #[test]
     fn failed_command_receipt_is_compact_expands_and_never_repeats_shell_note() {
         let receipt = json!({
@@ -1067,25 +1098,23 @@ mod tests {
         assert!(!human.state.lock().unwrap().text_open);
     }
     #[test]
-    fn viewport_welcome_uses_plain_history_lines() {
+    fn viewport_welcome_sanitizes_fields_without_parsing_markdown() {
         let screen = crate::screen::Screen::test_screen();
         welcome_to(
             std::path::Path::new("/tmp/проект\x1b"),
             "OpenRouter",
-            "model\x1b\u{202e}",
+            "**model**\x1b\u{202e}\nnext",
             true,
             Some(&screen),
         );
         let history = screen.history_text();
+        assert!(history.contains(concat!("rcode  v", env!("CARGO_PKG_VERSION"))));
         assert!(
-            history.starts_with(&format!(
-                "rcode {} · OpenRouter / model\\u{{202e}}\n",
-                env!("CARGO_PKG_VERSION")
-            )),
+            history.contains(r"OpenRouter / **model**\u{202e}\nnext"),
             "{history:?}"
         );
         assert!(history.contains("/tmp/проект\n"), "{history:?}");
-        assert!(!history.contains('\x1b') && !history.contains('╭'));
+        assert!(!history.contains('\x1b') && !history.contains('\u{202e}'));
     }
     #[test]
     fn viewport_summary_preserves_action_and_real_token_counts() {

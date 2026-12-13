@@ -560,7 +560,8 @@ pub(crate) enum LocalProfileWrite<'a> {
         activate: bool,
         allow_draft_model: bool,
     },
-    Vision {
+    Edit {
+        select_for_vision: bool,
         expected: Option<&'a ProviderSettings>,
         expected_key: Option<&'a str>,
         selection: &'a VisionSettings,
@@ -1470,9 +1471,11 @@ impl ConfigStore {
                 activate,
                 allow_draft_model,
             } => (force, activate, allow_draft_model),
-            LocalProfileWrite::Vision { .. } => {
+            LocalProfileWrite::Edit {
+                select_for_vision, ..
+            } => {
                 if profile.kind != ProviderKind::Local
-                    || !profile.local.as_ref().is_some_and(|p| p.vision)
+                    || (select_for_vision && !profile.local.as_ref().is_some_and(|p| p.vision))
                 {
                     bail!(
                         "Для чтения изображений нужен локальный профиль с поддержкой изображений"
@@ -1537,7 +1540,8 @@ impl ConfigStore {
         )?;
         crate::model_route::check_route_against_secret_dictionary(route_dict.as_ref(), &profile)?;
         let cred_slot = format!("{}{name}", crate::local::CREDENTIAL_PREFIX);
-        if let LocalProfileWrite::Vision {
+        if let LocalProfileWrite::Edit {
+            select_for_vision,
             expected,
             expected_key,
             selection,
@@ -1553,10 +1557,11 @@ impl ConfigStore {
                         != expected_key)
             {
                 bail!(
-                    "Профиль, ключ или выбор модели изменился в другом процессе. Повторите /vision"
+                    "Профиль, ключ или выбор модели изменился в другом процессе. Повторите выбор профиля"
                 );
             }
-            if prev_settings.active == ProviderKind::Local
+            if select_for_vision
+                && prev_settings.active == ProviderKind::Local
                 && prev_settings.local.active.as_deref() == Some(name)
             {
                 bail!("Это основной профиль. Добавьте отдельный сервер через /vision");
@@ -1581,7 +1586,13 @@ impl ConfigStore {
             .local
             .profiles
             .insert(name.to_owned(), profile.clone());
-        if matches!(write, LocalProfileWrite::Vision { .. }) {
+        if matches!(
+            write,
+            LocalProfileWrite::Edit {
+                select_for_vision: true,
+                ..
+            }
+        ) {
             settings.vision = VisionSettings {
                 provider: Some("local".into()),
                 model: Some(name.into()),

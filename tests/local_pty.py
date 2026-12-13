@@ -141,7 +141,7 @@ def vision_picker(binary, workspace, home, port, model, context):
         if edit:
             send("Изменить\r", "Изменить профиль чтения")
         send("\r", "Порт или URL [http" if edit else "Порт или URL · Enter")
-        send(str(port) + "\r", "загружена")
+        send((f"127.0.0.1:{port}" if edit else f":{port}") + "\r", "загружена")
         send("\r", "Сохранить и выбрать")
         assert any(str(context) in row for row in terminal.grid.rows()), terminal.dump()
 
@@ -186,6 +186,73 @@ def vision_picker(binary, workspace, home, port, model, context):
         terminal.close()
 
 
+def model_editor(binary, workspace, home, port):
+    home.mkdir(mode=0o700)
+    original = profile("main", closed_base(), "previous")
+    original["local"].update(key_required=True, thinking=False)
+    saved = {"version": 1, "active": "custom",
+             "providers": {"custom": {"kind": "custom", "model": "offline", "base_url": closed_base()}},
+             "local": {"active": "main", "profiles": {"main": original}}}
+    write_config(home, saved)
+    seed_orphan(home, "main")
+    terminal = LocalTerminal(binary, workspace, home, [])
+    path = home / "config.json"
+
+    def send(keys, label):
+        terminal.send(keys)
+        terminal.until(lambda: any(label in row for row in terminal.grid.rows()), label)
+
+    def preview():
+        send("/model\r", "Изменить локальный профиль")
+        send("Изменить локальный профиль\r", "Локальные профили · редактирование")
+        send("\r", "Порт или URL [http")
+        send(f":{port}\r", "Выберите модель · local")
+        send("model-x\r", "Сохранить и выбрать")
+        assert any("Ключ прежнего адреса" in row for row in terminal.grid.rows()), terminal.dump()
+
+    try:
+        terminal.until(terminal.editor_ready, "initial composer")
+        send("/model\r", "Добавить модель")
+        send("Добавить модель\r", "Локальная модель · local")
+        terminal.send("\x1b")
+        terminal.until(terminal.editor_ready, "cancel connection from /model")
+        preview()
+        terminal.send("\x1b")
+        terminal.until(terminal.editor_ready, "cancel local profile changes")
+        assert json.loads(path.read_text()) == saved
+        assert ORPHAN in (home / "credentials.json").read_text()
+        preview()
+        send("Контекст\r", "Контекст в токенах")
+        send("65536\r", "Сохранить и выбрать")
+        terminal.send("\r")
+        terminal.until(terminal.editor_ready, "save and select local profile")
+        terminal.assert_footer("model-x", "local")
+        updated = json.loads(path.read_text())
+        assert updated["active"] == "local" and updated["local"]["active"] == "main", updated
+        assert not updated.get("vision", {}).get("model"), updated
+        target = updated["local"]["profiles"]["main"]
+        assert target["base_url"] == f"http://127.0.0.1:{port}/v1", target
+        assert target["model"] == "model-x" and not target["local"].get("vision"), target
+        assert target["local"]["context_tokens"] == 65536 and target["local"]["thinking"] is False
+        assert not target["local"].get("key_required"), target
+        assert ORPHAN not in (home / "credentials.json").read_text()
+        assert ORPHAN not in terminal.text()
+        send("/model\r", "Изменить локальный профиль")
+        send("Изменить локальный профиль\r", "Локальные профили · редактирование")
+        send("\r", "Порт или URL [http")
+        send("\r", "Выберите модель · local")
+        send("\r", "Сохранить и выбрать")
+        send("Лимит ответа\r", "Лимит ответа в токенах")
+        send("2048\r", "Сохранить и выбрать")
+        terminal.send("\r")
+        terminal.until(terminal.editor_ready, "edit current profile in place")
+        assert json.loads(path.read_text())["local"]["profiles"]["main"]["max_output_tokens"] == 2048
+        terminal.send("/exit\r")
+        terminal.finished()
+    finally:
+        terminal.close()
+
+
 def main(binary):
     fixture = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     fixture.daemon_threads = True
@@ -204,6 +271,8 @@ def main(binary):
             vision_picker(binary, workspace, root / "vision", fixture.server_port, "mlx-community/vl", 131072)
             assert all(r[0] == "GET" and r[2] is None for r in fixture.requests), fixture.requests
             fixture.models = ["model-b", "model-x"]
+            model_editor(binary, workspace, root / "editor", fixture.server_port)
+            assert all(r[0] == "GET" and r[2] is None for r in fixture.requests), fixture.requests
             fixture.requests.clear()
 
             # 1. /provider local: active profile first, Enter keeps the previous model.

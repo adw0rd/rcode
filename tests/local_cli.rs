@@ -214,6 +214,51 @@ fn system_text(request: &Request) -> String {
 }
 
 #[test]
+fn local_address_shortcuts_probe_catalog_paths_without_credentials() {
+    for (input, path) in [("", "/v1"), (":", "/v2"), ("127.0.0.1:", "")] {
+        let home = Home::new();
+        let server = Server::start(move |request, _| {
+            if request.path == format!("{path}/models") {
+                Response::json(200, json!({"data":[{"id":"chat"}]}))
+            } else {
+                Response::json(404, json!({"error":"not found"}))
+            }
+        });
+        let address = format!("{input}{}", server.port);
+        home.ok(
+            &[
+                "local",
+                "add",
+                "example",
+                "--base-url",
+                &address,
+                "--runtime",
+                "openai",
+                "--model",
+                "chat",
+                "--api-key-stdin",
+            ],
+            Some("new-local-test-key\n"),
+        );
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(home.state.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved["local"]["profiles"]["example"]["base_url"],
+            format!("{}{path}", server.url)
+        );
+        no_cloud_key(&server);
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.method == "GET" && r.path.ends_with("/models"))
+        );
+        assert_eq!(requests.last().unwrap().path, format!("{path}/models"));
+    }
+}
+
+#[test]
 fn resume_local_session_uses_snapshot_endpoint_not_active_cloud() {
     let home = Home::new();
     let local = local_server("local-model", "FROM_LOCAL");

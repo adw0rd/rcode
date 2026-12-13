@@ -75,7 +75,6 @@ pub async fn run(
                 .base_url
                 .clone()
                 .context("Укажите адрес сервера: --base-url http://127.0.0.1:ПОРТ/v1")?;
-            let url = validate_local_endpoint(&base_url)?;
             let key = if *api_key_stdin {
                 Some(read_key()?)
             } else {
@@ -85,6 +84,9 @@ pub async fn run(
                 crate::local_app::remember_key(events, key);
             }
             let extra_secrets: Vec<String> = key.iter().cloned().collect();
+            let base_url =
+                crate::local_app::resolve_address(store, &base_url, &extra_secrets).await?;
+            let url = validate_local_endpoint(&base_url)?;
             let mut precheck =
                 profile_settings(name, &base_url, runtime.unwrap_or(LocalRuntime::OpenAi), "");
             precheck.ca_file = cli

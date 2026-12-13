@@ -234,6 +234,55 @@ pub fn validate_local_endpoint(value: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Only an address without a path opts into API version discovery. An explicit
+/// scheme is binding, in particular HTTPS is never downgraded.
+pub(crate) fn endpoint_candidates(input: &str) -> Result<Vec<String>> {
+    let input = input.trim();
+    if input.is_empty()
+        || input
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        bail!("Введите порт (например, 18092) или адрес локального сервера");
+    }
+    let explicit = input.split_once("://");
+    let authority = explicit.map_or(input, |(_, rest)| rest);
+    let (host, path) = authority
+        .split_once('/')
+        .map_or((authority, None), |(host, rest)| (host, Some(rest)));
+    let shorthand = host.strip_prefix(':').unwrap_or(host);
+    let host = if explicit.is_none() && shorthand.bytes().all(|c| c.is_ascii_digit()) {
+        let port = shorthand
+            .parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("Порт должен быть от 1 до 65535"))?;
+        format!("127.0.0.1:{port}")
+    } else {
+        host.to_owned()
+    };
+    let schemes = match explicit {
+        Some((scheme, _)) => vec![scheme],
+        None => vec!["http", "https"],
+    };
+    let mut candidates = Vec::new();
+    for scheme in schemes {
+        let origin = format!("{scheme}://{host}");
+        let url = validate_local_endpoint(&origin)?;
+        if url.port_or_known_default() == Some(0) {
+            bail!("Порт должен быть от 1 до 65535");
+        }
+        if let Some(path) = path {
+            let base = format!("{origin}/{path}");
+            validate_local_endpoint(&base)?;
+            candidates.push(base);
+        } else {
+            for suffix in ["/v1", "/v2", ""] {
+                candidates.push(format!("{origin}{suffix}"));
+            }
+        }
+    }
+    Ok(candidates)
+}
+
 /// Identity of the endpoint a key is bound to. Strict per address literal:
 /// `127.0.0.1`, `127.0.0.2` and `[::1]` can be different processes on the same
 /// port. Only `localhost` is normalized to `127.0.0.1`, because local clients
@@ -332,6 +381,57 @@ pub fn validate_key(value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_shortcuts_are_bounded_to_the_requested_host_and_port() {
+        let by_port = endpoint_candidates("18092").unwrap();
+        assert_eq!(by_port, endpoint_candidates("127.0.0.1:18092").unwrap());
+        assert_eq!(by_port, endpoint_candidates(" :18092 ").unwrap());
+        assert_eq!(
+            endpoint_candidates(":18092/v2").unwrap(),
+            ["http://127.0.0.1:18092/v2", "https://127.0.0.1:18092/v2"]
+        );
+        assert_eq!(by_port[0], "http://127.0.0.1:18092/v1");
+        assert_eq!(by_port.len(), 6);
+        assert!(
+            by_port
+                .iter()
+                .all(|url| validate_local_endpoint(url).unwrap().port() == Some(18092))
+        );
+        assert_eq!(
+            endpoint_candidates("https://[::1]:8080/api/v1").unwrap(),
+            ["https://[::1]:8080/api/v1"]
+        );
+        assert_eq!(
+            endpoint_candidates("http://localhost:18092/").unwrap(),
+            ["http://localhost:18092/"]
+        );
+        assert!(
+            endpoint_candidates("https://localhost:8080")
+                .unwrap()
+                .iter()
+                .all(|s| s.starts_with("https://"))
+        );
+        for s in [
+            "",
+            "0",
+            "65536",
+            ":",
+            ":0",
+            ":65536",
+            "::18092",
+            ":18092@other",
+            "localhost:0",
+            "http://127.0.0.1:0/v1",
+            "http://u:p@localhost/v1",
+            "example.com:8080",
+            "https://example.com/v1",
+            "localhost:10/v1?foo",
+            "127.0.0.1:8080#f",
+        ] {
+            assert!(endpoint_candidates(s).is_err(), "{s}");
+        }
+    }
 
     #[test]
     fn endpoint_identity_is_strict_per_loopback_address() {

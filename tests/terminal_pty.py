@@ -842,6 +842,15 @@ def main(binary):
             assert "↑0 ↓0" in terminal.grid.rows()[-1], terminal.dump()
             assert sum(not row for row in terminal.grid.rows()[:20]) >= 10, terminal.dump()
             terminal.capture("initial")
+            assert any("█▀▀▄  ▄▀▀▀" in row and "rcode" in row for row in terminal.grid.rows()), terminal.dump()
+            assert any("custom / alpha-one" in row for row in terminal.grid.rows()), terminal.dump()
+            assert any("/vision изображения" in row for row in terminal.grid.rows()), terminal.dump()
+            terminal.resize(54, 24)
+            terminal.until(lambda: any("█▀▀▄     │  rcode" in row for row in terminal.grid.rows()),
+                           "compact logo after resize")
+            terminal.resize(140, 28)
+            terminal.until(lambda: terminal.editor_ready() and any("█▀▀▄  ▄▀▀▀" in row for row in terminal.grid.rows()),
+                           "wide logo after resize")
             assert terminal.grid.keyboard_stack[-1] & 1, "Shift+Enter requires keyboard protocol opt-in"
 
             # Ghostty on macOS sends ESC b/f for Option+Arrow. Other terminals
@@ -987,14 +996,27 @@ def main(binary):
             assert fixture.recorded()[-1]["messages"][-1]["content"] == "SHIFT_Привет\nвторая\nтретья\nчетвёртая\nпятая\nшестая"
             assert terminal.grid.keyboard_stack[-1] & 1
 
-            # Legacy password/line forms temporarily leave Screen's keyboard mode.
+            # The provider menu and masked fields stay inside Screen. Esc cancels both.
+            terminal.send("/connect\r")
+            names = ["Yandex AI Studio", "GigaChat", "OpenRouter", "Свой API", "Локальная модель"]
+            terminal.until(lambda: all(any(name in row for row in terminal.grid.rows()) for name in names), "provider picker")
+            rows = terminal.grid.rows()
+            assert len({next(i for i, row in enumerate(rows) if name in row) for name in names}) == len(names), terminal.dump()
+            terminal.send("\x1b")
+            terminal.until(terminal.editor_ready, "editor after cancelled provider menu")
             terminal.send("/connect custom\r")
             terminal.expect("Адрес API")
-            assert not terminal.grid.alternate
-            assert terminal.grid.keyboard_stack == [0]
-            terminal.send("\x03")
+            assert terminal.grid.alternate and terminal.grid.keyboard_stack == [0, 1]
+            terminal.send("\x1b")
             terminal.until(terminal.editor_ready, "editor after cancelled connection form")
-            assert terminal.grid.keyboard_stack == [0, 1], "Keyboard mode was not restored after suspend"
+            terminal.send("/connect yandex\r")
+            terminal.until(lambda: any("ID каталога (Folder ID)" in row for row in terminal.grid.rows()), "folder")
+            terminal.send("test-folder\r")
+            terminal.until(lambda: any("ввод скрыт" in row for row in terminal.grid.rows()), "secret field")
+            terminal.send("test-hidden-value\x1b")
+            terminal.until(terminal.editor_ready, "editor after secret field")
+            assert "test-hidden-value" not in terminal.text()
+            assert terminal.grid.keyboard_stack == [0, 1]
 
             terminal.command("HISTORY_REQUEST", "LATEST_HISTORY_VISIBLE")
             terminal.expect_body("LATEST_HISTORY_VISIBLE")
@@ -1395,12 +1417,12 @@ def main(binary):
             mark = terminal.mark()
             terminal.send("TOOL_DETAILS_TOGGLE\r")
             terminal.until(lambda: "↳ выполняется" in "\n".join(terminal.grid.rows())
-                           and "stderr: error stream" in "\n".join(terminal.grid.rows())
-                           and "stdout: third output" in "\n".join(terminal.grid.rows()),
+                           and "│ error stream" in "\n".join(terminal.grid.rows())
+                           and "      third output" in "\n".join(terminal.grid.rows()),
                            "live stdout and stderr before the command exits")
             terminal.expect_body("● $ printf")
             assert not fixture.detail_started.is_set(), terminal.dump()
-            assert "stdout: first output" not in "\n".join(terminal.grid.rows()), terminal.dump()
+            assert "first output" not in "\n".join(terminal.grid.rows()), terminal.dump()
             terminal.send("\x0f")
             terminal.until(lambda: "first output" in "\n".join(terminal.grid.rows())
                            and "[REDACTED]" in "\n".join(terminal.grid.rows())
@@ -1408,23 +1430,26 @@ def main(binary):
                            "expansion while the command is running")
             assert "pty-router-fixture" not in terminal.text(mark), terminal.dump()
             terminal.send("\x0f")
-            terminal.until(lambda: "stdout: first output" not in "\n".join(terminal.grid.rows())
+            terminal.until(lambda: "first output" not in "\n".join(terminal.grid.rows())
                            and "Ctrl+O подробности" in terminal.grid.rows()[-1],
                            "collapse while the command is running")
             (workspace / "release-output").touch()
             terminal.until(fixture.detail_started.is_set, "tool receipt before held model response")
-            terminal.until(lambda: "exit 0 · успешно" in "\n".join(terminal.grid.rows())
-                           and "first output" in "\n".join(terminal.grid.rows())
+            terminal.until(lambda: "… ещё 2 строки" in "\n".join(terminal.grid.rows())
+                           and "└ first output" in "\n".join(terminal.grid.rows())
                            and "шаг 2/32" in terminal.grid.rows()[-1]
                            and "Ctrl+O подробности" in terminal.grid.rows()[-1],
                            "compact receipt and expansion hint")
             assert "third output" not in "\n".join(terminal.grid.rows()), terminal.dump()
+            assert "exit 0 · успешно" not in "\n".join(terminal.grid.rows()), terminal.dump()
             terminal.capture("tool_receipt_compact")
             terminal.send("\x0f")
             terminal.until(lambda: "third output" in "\n".join(terminal.grid.rows())
                            and "fourth output" in "\n".join(terminal.grid.rows())
                            and "Ctrl+O свернуть вывод" in terminal.grid.rows()[-1],
                            "expanded command receipt")
+            assert "exit 0 · успешно" in "\n".join(terminal.grid.rows()), terminal.dump()
+            assert "stdout:" not in terminal.text(mark) and "stderr:" not in terminal.text(mark), terminal.dump()
             terminal.capture("tool_receipt_expanded")
             terminal.send("\x0f")
             terminal.until(lambda: "third output" not in "\n".join(terminal.grid.rows())
@@ -1858,6 +1883,7 @@ def main(binary):
             plain = Terminal(binary, workspace, home, args=("--plain",))
             try:
                 plain.expect("rcode ›")
+                assert "█▀▀▄" not in plain.text() and "/help — команды" in plain.text()
                 plain_mark=plain.mark()
                 plain.send("PLAIN_HISTORY_ENTRY\r")
                 plain.expect("READY_CUSTOM",plain_mark)

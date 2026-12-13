@@ -33,7 +33,14 @@ pub fn line(label: &str, default: &str) -> Result<String> {
             format!(" [{}]", safe(default))
         }
     );
-    let mut editor = rustyline::DefaultEditor::new()?;
+    let config = rustyline::Config::builder()
+        .keyseq_timeout(Some(100))
+        .build();
+    let mut editor = rustyline::DefaultEditor::with_config(config)?;
+    editor.bind_sequence(
+        rustyline::KeyEvent(rustyline::KeyCode::Esc, rustyline::Modifiers::NONE),
+        rustyline::Cmd::Interrupt,
+    );
     let input = editor.readline(&prompt).map_err(|e| match e {
         rustyline::error::ReadlineError::Interrupted => {
             anyhow::Error::new(io::Error::new(io::ErrorKind::Interrupted, "Ввод прерван"))
@@ -48,19 +55,69 @@ pub fn line(label: &str, default: &str) -> Result<String> {
     })
 }
 pub fn select_provider() -> Result<ProviderKind> {
+    provider_menu(terminal::supported())
+}
+
+fn provider_menu(rich: bool) -> Result<ProviderKind> {
+    let providers = ProviderKind::all();
+    let choices: Vec<_> = providers
+        .iter()
+        .map(|kind| {
+            let (label, detail) = match kind {
+                ProviderKind::Yandex => ("Yandex AI Studio", "API-ключ и каталог Yandex Cloud"),
+                ProviderKind::GigaChat => ("GigaChat", "Ключ авторизации Sber Studio"),
+                ProviderKind::OpenRouter => ("OpenRouter", "Каталог моделей по API-ключу"),
+                ProviderKind::Custom => ("Свой API · custom", "Адрес OpenAI-совместимого сервера"),
+                ProviderKind::Local => (
+                    "Локальная модель · local",
+                    "Порт или URL · Ollama, llama.cpp, MLX, LM Studio",
+                ),
+            };
+            Choice {
+                label: label.into(),
+                detail: detail.into(),
+                enabled: true,
+            }
+        })
+        .collect();
+    if rich && terminal::supported() {
+        return terminal::select("Подключить провайдера", &choices, 0)?
+            .map(|index| providers[index])
+            .ok_or_else(connection_cancelled);
+    }
     let _suspended = crate::screen::suspend()?;
-    eprintln!(
-        "\nПровайдер: 1) Yandex AI Studio  2) GigaChat  3) OpenRouter  4) свой OpenAI API  5) локальная модель (Ollama, llama.cpp, MLX, LM Studio)"
-    );
-    match line("Выбор", "1")?.as_str() {
-        "1" | "yandex" => Ok(ProviderKind::Yandex),
-        "2" | "gigachat" => Ok(ProviderKind::GigaChat),
-        "3" | "openrouter" => Ok(ProviderKind::OpenRouter),
-        "4" | "custom" => Ok(ProviderKind::Custom),
-        "5" | "local" => Ok(ProviderKind::Local),
-        _ => bail!("Выберите номер от 1 до 5"),
+    eprintln!("\nПодключить провайдера");
+    for (i, c) in choices.iter().enumerate() {
+        eprintln!("  {}. {} — {}", i + 1, c.label, c.detail);
+    }
+    let answer = line("Выбор (0 — отмена)", "1")?;
+    if answer == "0" {
+        return Err(connection_cancelled());
+    }
+    providers
+        .into_iter()
+        .enumerate()
+        .find(|(i, k)| answer == (i + 1).to_string() || answer == k.as_str())
+        .map(|(_, k)| k)
+        .ok_or_else(|| anyhow::anyhow!("Выберите номер от 1 до 5"))
+}
+
+pub(crate) fn connection_line(label: &str, default: &str) -> Result<String> {
+    if crate::screen::current().is_some() {
+        terminal::field(label, default, true)?.ok_or_else(connection_cancelled)
+    } else {
+        line(label, default)
     }
 }
+
+pub(crate) fn connection_password(label: &str) -> Result<String> {
+    if crate::screen::current().is_some() {
+        terminal::secret_field(label)?.ok_or_else(connection_cancelled)
+    } else {
+        password(label)
+    }
+}
+
 pub async fn connect(
     store: &ConfigStore,
     settings: &mut Settings,
@@ -87,10 +144,7 @@ pub(crate) async fn connect_with_secrets(
     }
     let kind = match kind {
         Some(kind) => kind,
-        None => {
-            let _suspended = crate::screen::suspend()?;
-            select_provider()?
-        }
+        None => provider_menu(rich)?,
     };
     if kind == ProviderKind::Local {
         return crate::local_ui::connect_with_secrets(
@@ -103,18 +157,18 @@ pub(crate) async fn connect_with_secrets(
         )
         .await;
     }
-    // Only the legacy line/password forms own the suspended terminal. The
-    // searchable picker below needs Screen's input and renderer running.
     *settings = store.load()?;
     let initial_disk = crate::model_route::configured_cloud_provider(settings, kind)?
         .unwrap_or_else(|| settings.provider(kind));
     let (mut p, key, save_key) = {
-        let _suspended = crate::screen::suspend()?;
+        macro_rules! hint {
+            ($($arg:tt)*) => { crate::screen::notice(format!($($arg)*)) };
+        }
         let mut p = initial_disk.clone();
         if let Some(ca) = ca_override {
             p.ca_file = Some(crate::model_route::normalize_ca_path(ca));
         } else if p.ca_file.as_ref().is_some_and(|ca| !ca.is_absolute()) {
-            let ca_input = line(
+            let ca_input = connection_line(
                 "Абсолютный путь к CA-файлу (пусто — сбросить на системный)",
                 "",
             )?;
@@ -140,12 +194,12 @@ pub(crate) async fn connect_with_secrets(
             }
             ProviderKind::Local => "Локальный OpenAI-совместимый сервер на 127.0.0.1",
         };
-        eprintln!(
+        hint!(
             "\n{}\nКлюч вводится скрыто и хранится локально отдельно от настроек.",
             link
         );
         if kind == ProviderKind::Yandex {
-            eprintln!(
+            hint!(
                 "\nИз окна создания API-ключа понадобится «Секретный ключ».\n\
              «Идентификатор API-ключа» вводить не нужно: это не ID каталога.\n\
              Для API также нужен ID каталога Yandex Cloud, в котором создан ключ.\n\
@@ -165,7 +219,7 @@ pub(crate) async fn connect_with_secrets(
             }
         };
         if kind == ProviderKind::Yandex {
-            eprintln!(
+            hint!(
                 "\nОткройте https://console.yandex.cloud/ и выберите каталог, в котором создан ключ.\n\
              Скопируйте ID под названием каталога или из адреса .../folders/<ID каталога>.\n\
              Инструкция: https://yandex.cloud/ru/docs/resource-manager/operations/folder/get-id"
@@ -179,7 +233,7 @@ pub(crate) async fn connect_with_secrets(
                 .or_else(|| uri.as_ref().and_then(|u| u.host_str()))
                 .unwrap_or_default();
             let folder_default = safe_prompt_default(raw_folder_default, "");
-            let folder = line(
+            let folder = connection_line(
                 "ID каталога (Folder ID) или полный gpt:// URI",
                 &folder_default,
             )?;
@@ -199,19 +253,17 @@ pub(crate) async fn connect_with_secrets(
                 p.base_url.as_deref().unwrap_or_default(),
                 "http://localhost:11434/v1",
             );
-            p.base_url = Some(line("Адрес API", &base_default)?);
+            p.base_url = Some(connection_line("Адрес API", &base_default)?);
         }
         if kind == ProviderKind::GigaChat {
-            eprintln!(
-                "\nИз Sber Studio понадобится Authorization Key; Client ID отдельно не нужен."
-            );
+            hint!("\nИз Sber Studio понадобится Authorization Key; Client ID отдельно не нужен.");
             let scope_default = safe_prompt_default(
                 p.scope.as_deref().unwrap_or("GIGACHAT_API_PERS"),
                 "GIGACHAT_API_PERS",
             );
-            let scope = line("Scope", &scope_default)?;
+            let scope = connection_line("Scope", &scope_default)?;
             p.scope = Some(scope);
-            eprintln!(
+            hint!(
                 "Сертификат для GigaChat настраивается автоматически. Собственный CA можно задать через --ca-file."
             );
         }
@@ -233,22 +285,23 @@ pub(crate) async fn connect_with_secrets(
                 .is_none_or(|saved| !crate::model_route::RouteIdentity::same_connection(saved, &p));
         let (key, save_key) = match existing_cred {
             Some(existing) if !(connection_changed && existing.source == "credentials.json") => {
-                eprintln!("Ключ уже доступен: {}", safe(&existing.source));
+                hint!("Ключ уже доступен: {}", safe(&existing.source));
                 if existing.source == "credentials.json"
-                    && line("Заменить сохранённый ключ? y/N", "n")?.eq_ignore_ascii_case("y")
+                    && connection_line("Заменить сохранённый ключ? y/N", "n")?
+                        .eq_ignore_ascii_case("y")
                 {
-                    (password("Новый ключ: ")?, true)
+                    (connection_password("Новый ключ: ")?, true)
                 } else {
                     (existing.value, false)
                 }
             }
             _ => {
                 if connection_changed {
-                    eprintln!(
+                    hint!(
                         "Параметры подключения изменились; сохранённый ключ прежнего адреса не переносится."
                     );
                 }
-                let key = password(if kind == ProviderKind::Yandex {
+                let key = connection_password(if kind == ProviderKind::Yandex {
                     "Секретный ключ AI Studio (ввод скрыт): "
                 } else {
                     "Ключ (ввод скрыт): "
@@ -351,7 +404,7 @@ pub(crate) async fn connect_with_secrets(
     Ok(saved)
 }
 
-fn connection_cancelled() -> anyhow::Error {
+pub(crate) fn connection_cancelled() -> anyhow::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Подключение отменено").into()
 }
 
@@ -508,7 +561,7 @@ pub(crate) fn pick_model(
         } else {
             ""
         };
-        line("ID модели", manual_default)?
+        connection_line("ID модели", manual_default)?
     } else {
         models[index].id.clone()
     }))

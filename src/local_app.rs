@@ -174,6 +174,69 @@ pub(crate) fn check_current_with_baseline(
     Ok(settings)
 }
 
+/// Resolve an operator-supplied shortcut. Probes carry no credentials and
+/// only touch the loopback address and port the operator just supplied.
+pub(crate) async fn resolve_address(
+    store: &ConfigStore,
+    input: &str,
+    secrets: &[String],
+) -> Result<String> {
+    let candidates = crate::local::endpoint_candidates(input)?;
+    let fallback = candidates[0].clone();
+    if candidates.len() == 1 {
+        return Ok(fallback);
+    }
+    let dict = crate::model_route::build_route_secret_dictionary(store, secrets)?;
+    for base in &candidates {
+        let route =
+            crate::local::profile_settings("local", base, crate::local::LocalRuntime::OpenAi, "");
+        crate::model_route::check_route_against_secret_dictionary(dict.as_ref(), &route)?;
+    }
+    let probe = async {
+        for base_url in candidates {
+            let candidate = crate::local_runtime::Candidate {
+                base_url,
+                runtime: Some(crate::local::LocalRuntime::OpenAi),
+            };
+            if let Some(found) =
+                crate::local_runtime::discover(&[candidate], crate::local_runtime::PROBE_DEADLINE)
+                    .await
+                    .pop()
+            {
+                return Some(found.base_url);
+            }
+        }
+        None
+    };
+    let result = connection_request(
+        "Определяю адрес API",
+        tokio::time::timeout(std::time::Duration::from_secs(4), probe),
+    )
+    .await?;
+    Ok(result.ok().flatten().unwrap_or(fallback))
+}
+
+pub(crate) async fn connection_request<T>(
+    label: &str,
+    request: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let screen = crate::screen::current();
+    if let Some(screen) = &screen {
+        screen.bind_cancel(cancel.clone());
+        screen.busy(label);
+    }
+    let result = tokio::select! {
+        value = request => Ok(value),
+        _ = cancel.cancelled() => Err(crate::ui::connection_cancelled()),
+        _ = tokio::signal::ctrl_c() => Err(crate::ui::connection_cancelled()),
+    };
+    if let Some(screen) = screen {
+        screen.pause();
+    }
+    result
+}
+
 /// Read-only, best effort. A loaded runtime limit takes priority over a
 /// catalog entry. Never infer context from a suffix in the model name.
 pub(crate) async fn detect_profile_context(

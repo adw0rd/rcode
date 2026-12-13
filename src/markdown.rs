@@ -14,6 +14,7 @@ pub(crate) enum Tone {
     Muted,
     Accent,
     InlineCode,
+    Palette(u8),
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Style {
@@ -104,7 +105,7 @@ impl Markdown {
         rows
     }
 }
-fn span(text: &str, style: Style) -> Span {
+pub(crate) fn span(text: &str, style: Style) -> Span {
     // Entities decoded by the Markdown parser also pass through the sanitizer.
     Span {
         text: ui::safe(text).replace('\t', "    ").replace('\n', "\\n"),
@@ -127,7 +128,7 @@ fn cells(spans: &[Span]) -> usize {
         .map(|s| UnicodeWidthStr::width(s.text.as_str()))
         .sum()
 }
-fn wrap(spans: &[Span], continuation: &[Span], width: usize) -> Vec<Row> {
+pub(crate) fn wrap(spans: &[Span], continuation: &[Span], width: usize) -> Vec<Row> {
     if width == 0 {
         return vec![Row::default()];
     }

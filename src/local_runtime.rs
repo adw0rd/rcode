@@ -300,7 +300,7 @@ async fn guess_llamacpp_or_mlx(client: &reqwest::Client, base: &Url, end: Instan
     }
 }
 
-async fn bounded_body(response: reqwest::Response) -> Option<Vec<u8>> {
+async fn bounded_body(mut response: reqwest::Response) -> Option<Vec<u8>> {
     const LIMIT: usize = 1024 * 1024;
     if response
         .content_length()
@@ -308,8 +308,14 @@ async fn bounded_body(response: reqwest::Response) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let bytes = response.bytes().await.ok()?;
-    (bytes.len() <= LIMIT).then(|| bytes.to_vec())
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > LIMIT - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 
 #[cfg(test)]
