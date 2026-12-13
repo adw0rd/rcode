@@ -1,4 +1,4 @@
-"""Записать docs/demo.gif на macOS или Linux с помощью vhs, ttyd, ffmpeg и uv.
+"""Записать демо и обновить ссылку в README на macOS или Linux с помощью vhs, ttyd, ffmpeg и uv.
 
 Локальная модель: python3 scripts/record-demo.py --local-port 18091
 Платный API с настроенным ключом: python3 scripts/record-demo.py --gigachat
@@ -8,11 +8,12 @@ import ast
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
+
+from readme_media import ROOT, current_version, update_media
 
 
 def configure_gigachat(state):
@@ -72,9 +73,8 @@ def main():
     if sys.platform not in ('darwin', 'linux'):
         parser.error('Для записи демо нужна macOS или Linux')
 
-    repo = Path(__file__).resolve().parent.parent
-    version = re.search(r'^version = "([^"]+)"', (repo / 'Cargo.toml').read_text(), re.M).group(1)
-    binary = args.binary or repo / 'target/release/rcode'
+    version = current_version()
+    binary = args.binary or ROOT / 'target/release/rcode'
     if not binary.is_file() or subprocess.check_output([binary, '--version'], text=True).strip() != f'rcode {version}':
         parser.error(f'Нужен rcode {version}. Выполните cargo build --release --locked или задайте --binary')
 
@@ -100,10 +100,10 @@ def main():
             (state / 'config.json').write_text('{"version":1,"active":"local","providers":{}}')
             subprocess.run(['rcode', 'local', 'add', 'demo', '--base-url', f':{args.local_port}',
                             '--thinking', 'off', '--activate'], cwd=project, env=env, check=True, timeout=30)
-        subprocess.run(['vhs', repo / 'docs/demo.tape'], cwd=root, env=env, check=True, timeout=270)
+        subprocess.run(['vhs', ROOT / 'docs/demo.tape'], cwd=root, env=env, check=True, timeout=270)
         check_sources(project)
-        shutil.copyfile(root / 'demo.gif', repo / 'docs/demo.gif')
-        print(f'rcode {version} · запись сохранена в docs/demo.gif')
+        target = update_media(demo=root / 'demo.gif')
+        print(f'rcode {version} · запись сохранена в {target}')
 
 
 if __name__ == '__main__':

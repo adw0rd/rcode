@@ -14,6 +14,8 @@ jobs:
       RCODE_REQUIRE_PTY_TEST: ${{ matrix.os != 'windows-latest' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
+      - run: python3 scripts/readme_media.py --check
+        if: runner.os == 'Linux'
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
